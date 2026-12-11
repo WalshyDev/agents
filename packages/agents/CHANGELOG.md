@@ -1,5 +1,13 @@
 # @cloudflare/agents
 
+## 0.36.1
+
+### Patch Changes
+
+- [#4064](https://github.com/cloudflare/agents/pull/4064) [`f428f2c`](https://github.com/cloudflare/agents/commit/f428f2c19ff0622bcee4ab33ad93fa27c11cf58f) Thanks [@github-actions](https://github.com/apps/github-actions)! - Fix `truncateOlderMessages()` and `truncateOlderToolResults()` splitting UTF-16 surrogate pairs, which left lone surrogates in truncated text.
+
+- [#4057](https://github.com/cloudflare/agents/pull/4057) [`572f4cc`](https://github.com/cloudflare/agents/commit/572f4ccea593f2f1fd31b42f28387bc056277d4c) Thanks [@github-actions](https://github.com/apps/github-actions)! - Join runs of `tool-input-delta` chunks before building a reply message, so a large streamed tool input no longer costs quadratic CPU and memory.
+
 ## 0.36.0
 
 ### Minor Changes
