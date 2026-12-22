@@ -14,7 +14,8 @@ import {
 } from "../../observability/mcp-tracing/recorder";
 import {
   HTTP_NETWORK,
-  instrumentServerTransport
+  instrumentServerTransport,
+  markMcpHandled
 } from "../../observability/mcp-tracing/server";
 
 /** Options for the retained SDK v1, sessionful handler. */
@@ -77,6 +78,8 @@ export function createLegacyMcpHandler(
     if (route && url.pathname !== route) {
       return new Response("Not Found", { status: 404 });
     }
+
+    markMcpHandled(ctx);
 
     const transport =
       providedTransport ?? new WorkerTransport(transportOptions);

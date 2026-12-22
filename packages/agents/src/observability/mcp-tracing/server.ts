@@ -16,12 +16,15 @@
 import type { McpSpan, McpTracer } from "./recorder";
 import {
   describeRequest,
+  McpAttributes,
   OTHER_METHOD,
   parseTraceparent,
   peerOf,
   type McpNetwork,
   type McpPeer,
+  type McpRequestSpan,
   type McpResponse,
+  type McpSpanAttributes,
   type McpTraceContext
 } from "./semconv";
 
@@ -426,11 +429,33 @@ export function recordAuthFailure(
       httpContext === undefined ? [] : [httpContext];
 
     tracer
-      .start(described, { links, waitUntil: options.waitUntil })
+      .start(refused(described), { links, waitUntil: options.waitUntil })
       .end({ type: "auth_failed", status });
   } catch (error) {
     tracer.report("auth_failure", error);
   }
+}
+
+/** What a caller without a valid token chose and a refused span leaves out. */
+const UNVERIFIED_ATTRIBUTES: ReadonlySet<string> = new Set([
+  McpAttributes.ResourceUri,
+  McpAttributes.JsonRpcRequestId
+]);
+
+/**
+ * A refused request's span, without the resource URI or request ID a caller
+ * without a valid token chose. Its trace context is kept, so an agent's
+ * refused call still joins the agent's trace.
+ */
+function refused(described: McpRequestSpan): McpRequestSpan {
+  const attributes: McpSpanAttributes = {};
+  for (const [key, value] of Object.entries(described.attributes)) {
+    if (!UNVERIFIED_ATTRIBUTES.has(key)) {
+      attributes[key] = value;
+    }
+  }
+
+  return { ...described, attributes };
 }
 
 /**
@@ -476,4 +501,19 @@ export function instrumentNextConnect(
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Execution contexts of requests that reached an MCP server handler. */
+const handledContexts = new WeakSet<object>();
+
+/** Notes that the request with `ctx` reached an MCP server handler. */
+export function markMcpHandled(ctx: object | undefined): void {
+  if (ctx !== undefined) {
+    handledContexts.add(ctx);
+  }
+}
+
+/** Whether the request with `ctx` reached an MCP server handler. */
+export function mcpHandled(ctx: object): boolean {
+  return handledContexts.has(ctx);
 }

@@ -1,8 +1,14 @@
 import { env } from "cloudflare:workers";
-import { createExecutionContext } from "cloudflare:test";
+import {
+  createExecutionContext,
+  waitOnExecutionContext
+} from "cloudflare:test";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it, vi } from "vitest";
 import { getAgentByName } from "../..";
+import { traceMcpAuth } from "../../mcp";
+import { memoryExporter } from "../../observability/otlp/otlp";
+import { TestTracedMcpAgent } from "../agents/mcp";
 import worker from "../worker";
 import { establishSSEConnection } from "../shared/test-utils";
 
@@ -230,5 +236,57 @@ describe("McpAgent tracing", () => {
       "cloudflare.mcp.client.name": "agent"
     });
     expect(echo?.attributes["network.protocol.name"]).toBeUndefined();
+  });
+});
+
+describe("traceMcpAuth with McpAgent.serve", () => {
+  const spans = memoryExporter();
+  const mcp = TestTracedMcpAgent.serve("/traced-mcp", {
+    binding: "TestTracedMcpAgent"
+  });
+  const guarded = traceMcpAuth(
+    {
+      fetch(request: Request, bindings: typeof env, ctx: ExecutionContext) {
+        if (!request.headers.get("authorization")) {
+          return new Response("Unauthorized", { status: 401 });
+        }
+        return mcp.fetch(request, bindings, ctx);
+      }
+    },
+    { route: "/traced-mcp", mcpTracing: { tracing: { exporter: spans } } }
+  );
+  const request = (authorized: boolean) => {
+    const body = JSON.stringify(INITIALIZE);
+    return new Request(BASE_URL, {
+      method: "POST",
+      headers: {
+        Accept: "application/json, text/event-stream",
+        "Content-Type": "application/json",
+        "Content-Length": String(body.length),
+        ...(authorized && { Authorization: "Bearer token" })
+      },
+      body
+    });
+  };
+
+  it("records a refusal, and leaves a request McpAgent served to it", async () => {
+    const refusedCtx = createExecutionContext();
+    const refused = await guarded.fetch(request(false), env, refusedCtx);
+    await waitOnExecutionContext(refusedCtx);
+
+    const servedCtx = createExecutionContext();
+    const served = await guarded.fetch(request(true), env, servedCtx);
+    await served.text();
+    await waitOnExecutionContext(servedCtx);
+
+    expect(refused.status).toBe(401);
+    expect(served.status).toBe(200);
+    expect(spans.spans().map((span) => span.attributes)).toMatchObject([
+      {
+        "mcp.method.name": "initialize",
+        "cloudflare.mcp.outcome": "auth_failed",
+        "cloudflare.mcp.client.name": "vscode"
+      }
+    ]);
   });
 });

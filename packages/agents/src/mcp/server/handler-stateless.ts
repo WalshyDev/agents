@@ -18,6 +18,7 @@ import {
   type McpAuthContext
 } from "./auth-context";
 import { internalErrorResponse, reportHandlerError } from "./handler-errors";
+import { discardProbe, firstMessage, messageOf, probeOf } from "./trace-auth";
 import { createLegacyCompatibilityRequestHandler } from "./handler-legacy-compat";
 import type { CORSOptions } from "../types";
 import {
@@ -29,6 +30,7 @@ import {
 import {
   HTTP_NETWORK,
   instrumentNextConnect,
+  markMcpHandled,
   recordAuthFailure
 } from "../../observability/mcp-tracing/server";
 
@@ -263,6 +265,9 @@ export function createStatelessMcpHandler(
       return withCors(new Response("Not Found", { status: 404 }), corsOptions);
     }
 
+    // `traceMcpAuth` records refusals only for requests that never got here.
+    markMcpHandled(flushCtx);
+
     // The SDK app factories can distinguish their bind address from an
     // attacker-controlled Host header. A bare Worker cannot. Use defaults we
     // can establish independently: localhost-class names, a standard
@@ -323,6 +328,9 @@ export function createStatelessMcpHandler(
       legacyCompatibilityHandler !== undefined &&
       (await isLegacyRequest(request, requestOptions?.parsedBody));
 
+    // The SDK reads the body; a small copy names a request it refuses.
+    let probe: Body | undefined;
+
     try {
       const verified = workerCtx
         ? getVerifiedOAuthAuthInfo(workerCtx)
@@ -350,6 +358,10 @@ export function createStatelessMcpHandler(
           ? { ...requestOptions, ...(authInfo && { authInfo }) }
           : undefined;
       const trace = traceFor(mcpTracing, env, flushCtx);
+      if (trace !== undefined && requestOptions?.parsedBody === undefined) {
+        probe = probeOf(request);
+      }
+
       const handle = async () => {
         if (legacyRequest && legacyCompatibilityHandler) {
           return legacyCompatibilityHandler.fetch(request, upstreamOptions);
@@ -362,15 +374,23 @@ export function createStatelessMcpHandler(
         ? await runWithAuthContext(resolvedAuthContext, invoke)
         : await invoke();
 
-      // A request refused for its credentials never reached a server.
+      // A request refused for its credentials or scopes never reached a
+      // server. The SDK has read the body by then, so the copy is ready.
       if (
         trace !== undefined &&
         !trace.recorded &&
         (response.status === 401 || response.status === 403)
       ) {
+        const parsedBody = requestOptions?.parsedBody;
+        const message =
+          parsedBody === undefined
+            ? await messageOf(probe)
+            : firstMessage(parsedBody);
+
         recordAuthFailure(trace.tracer, request, response.status, {
           network: HTTP_NETWORK,
-          waitUntil: trace.waitUntil
+          waitUntil: trace.waitUntil,
+          message
         });
       }
 
@@ -381,6 +401,8 @@ export function createStatelessMcpHandler(
     } catch (error) {
       reportHandlerError(sdkOptions.onerror, error);
       return withCors(internalErrorResponse(), corsOptions);
+    } finally {
+      discardProbe(probe);
     }
   };
 

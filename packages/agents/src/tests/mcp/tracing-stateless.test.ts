@@ -6,7 +6,7 @@ import {
 import { McpServer, Server, requireScopes } from "@modelcontextprotocol/server";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { createMcpHandler } from "../../mcp/server";
+import { createMcpHandler, traceMcpAuth } from "../../mcp/server";
 import {
   memoryExporter,
   type MemoryExporter,
@@ -27,33 +27,35 @@ function modernRequest(
   } = {}
 ) {
   const name = typeof params.name === "string" ? params.name : undefined;
+  const body = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method,
+    params: {
+      ...params,
+      _meta: {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {
+          name: "claude-ai",
+          version: "0.9.1"
+        },
+        "io.modelcontextprotocol/clientCapabilities": {},
+        ...options.meta
+      }
+    }
+  });
   return new Request("http://example.com/mcp", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
+      "Content-Length": String(new TextEncoder().encode(body).length),
       Accept: "application/json, text/event-stream",
       "MCP-Protocol-Version": "2026-07-28",
       "Mcp-Method": method,
       ...(name && { "Mcp-Name": name }),
       ...options.headers
     },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method,
-      params: {
-        ...params,
-        _meta: {
-          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-          "io.modelcontextprotocol/clientInfo": {
-            name: "claude-ai",
-            version: "0.9.1"
-          },
-          "io.modelcontextprotocol/clientCapabilities": {},
-          ...options.meta
-        }
-      }
-    })
+    body
   });
 }
 
@@ -323,6 +325,107 @@ describe("createMcpHandler tracing", () => {
     expect(span.attributes["gen_ai.tool.name"]).toBeUndefined();
     // A refused request never reached the tool: no payloads.
     expect(JSON.stringify(span)).not.toContain("SECRET-SCOPE");
+  });
+
+  describe("a request refused for its scopes", () => {
+    const NO_SCOPES = { authInfo: { token: "t", clientId: "c", scopes: [] } };
+
+    async function refuse(request: Request) {
+      const spans = memoryExporter();
+      const handler = createMcpHandler(() => supportServer(), {
+        mcpTracing: { tracing: { exporter: spans } }
+      });
+
+      const response = await handler.fetch(request, NO_SCOPES);
+      await response.text();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(response.status).toBe(403);
+      return spans;
+    }
+
+    function legacyCall(traceparent: string) {
+      return legacyRequest(7, "tools/call", {
+        name: "delete_project",
+        arguments: {},
+        _meta: { traceparent }
+      });
+    }
+
+    it("keeps the caller's trace and client name", async () => {
+      const spans = await refuse(
+        modernRequest(
+          "tools/call",
+          { name: "delete_project", arguments: {} },
+          { meta: { traceparent: `00-${TRACE_ID}-${CALLER_SPAN_ID}-01` } }
+        )
+      );
+
+      const span = only(spans);
+      expect(span.traceId).toBe(TRACE_ID);
+      expect(span.parentSpanId).toBe(CALLER_SPAN_ID);
+      expect(span.attributes).toMatchObject({
+        "mcp.method.name": "tools/call",
+        "cloudflare.mcp.client.name": "claude-ai",
+        "cloudflare.mcp.outcome": "auth_failed"
+      });
+      expect(span.attributes["jsonrpc.request.id"]).toBeUndefined();
+    });
+
+    it("names a 2025-era request's method and keeps its trace", async () => {
+      const spans = await refuse(
+        legacyCall(`00-${TRACE_ID}-${CALLER_SPAN_ID}-01`)
+      );
+
+      const span = only(spans);
+      expect(span.name).toBe("tools/call");
+      expect(span.traceId).toBe(TRACE_ID);
+      expect(span.parentSpanId).toBe(CALLER_SPAN_ID);
+      expect(span.attributes["cloudflare.mcp.outcome"]).toBe("auth_failed");
+    });
+
+    it("records nothing when the caller's trace is unsampled", async () => {
+      const spans = await refuse(
+        modernRequest(
+          "tools/call",
+          { name: "delete_project", arguments: {} },
+          { meta: { traceparent: `00-${TRACE_ID}-${CALLER_SPAN_ID}-00` } }
+        )
+      );
+
+      expect(spans.spans()).toEqual([]);
+    });
+
+    it("records nothing when a 2025-era caller's trace is unsampled", async () => {
+      const spans = await refuse(
+        legacyCall(`00-${TRACE_ID}-${CALLER_SPAN_ID}-00`)
+      );
+
+      expect(spans.spans()).toEqual([]);
+    });
+
+    it("reads a body the caller already parsed", async () => {
+      const spans = memoryExporter();
+      const handler = createMcpHandler(() => supportServer(), {
+        mcpTracing: { tracing: { exporter: spans } }
+      });
+      const request = modernRequest(
+        "tools/call",
+        { name: "delete_project", arguments: {} },
+        { meta: { traceparent: `00-${TRACE_ID}-${CALLER_SPAN_ID}-01` } }
+      );
+      const parsedBody: unknown = await request.clone().json();
+
+      const response = await handler.fetch(request, {
+        ...NO_SCOPES,
+        parsedBody
+      });
+      await response.text();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(response.status).toBe(403);
+      expect(only(spans).traceId).toBe(TRACE_ID);
+    });
   });
 
   it("defaults to the OTLP binding and passes spans to waitUntil", async () => {
@@ -617,5 +720,104 @@ describe("createMcpHandler tracing", () => {
       "rpc.status_code": "-32603",
       "error.type": "-32603"
     });
+  });
+});
+
+describe("traceMcpAuth", () => {
+  /** An OAuth wrapper that refuses requests without a bearer token. */
+  function guarded(inner: ReturnType<typeof createMcpHandler>) {
+    return {
+      fetch(request: Request, bindings: unknown, ctx: ExecutionContext) {
+        if (!request.headers.get("authorization")) {
+          return new Response("Unauthorized", { status: 401 });
+        }
+        return inner(request, bindings, ctx);
+      }
+    };
+  }
+
+  it("records a request the OAuth layer refused as auth_failed", async () => {
+    const spans = memoryExporter();
+    const tracing = { exporter: spans };
+    const worker = traceMcpAuth(
+      guarded(
+        createMcpHandler(() => supportServer(), { mcpTracing: { tracing } })
+      ),
+      { mcpTracing: { tracing } }
+    );
+    const ctx = createExecutionContext();
+
+    const response = await worker.fetch(
+      legacyRequest(0, "initialize", {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: { name: "cursor", version: "2.1.0" }
+      }),
+      env,
+      ctx
+    );
+    await waitOnExecutionContext(ctx);
+
+    expect(response.status).toBe(401);
+    expect(only(spans).attributes).toMatchObject({
+      "mcp.method.name": "initialize",
+      "cloudflare.mcp.client.name": "cursor",
+      "cloudflare.mcp.outcome": "auth_failed",
+      "http.response.status_code": 401
+    });
+  });
+
+  it("leaves a request the MCP server handled to the server", async () => {
+    const spans = memoryExporter();
+    const tracing = { exporter: spans };
+    const worker = traceMcpAuth(
+      guarded(
+        createMcpHandler(() => supportServer(), { mcpTracing: { tracing } })
+      ),
+      { mcpTracing: { tracing } }
+    );
+    const ctx = createExecutionContext();
+    const request = modernRequest(
+      "tools/list",
+      {},
+      {
+        headers: { Authorization: "Bearer token" }
+      }
+    );
+
+    const response = await worker.fetch(request, env, ctx);
+    await response.text();
+    await waitOnExecutionContext(ctx);
+
+    expect(only(spans).attributes["cloudflare.mcp.outcome"]).toBe("success");
+  });
+
+  it("wraps a frozen handler", async () => {
+    const spans = memoryExporter();
+    const worker = traceMcpAuth(
+      Object.freeze({ fetch: () => new Response(null, { status: 401 }) }),
+      { mcpTracing: { tracing: { exporter: spans } } }
+    );
+    const ctx = createExecutionContext();
+
+    const response = await worker.fetch(modernRequest("tools/list"), env, ctx);
+    await waitOnExecutionContext(ctx);
+
+    expect(response.status).toBe(401);
+    expect(only(spans).attributes["mcp.method.name"]).toBe("tools/list");
+  });
+
+  it("ignores routes that aren't MCP", async () => {
+    const spans = memoryExporter();
+    const worker = traceMcpAuth(
+      { fetch: () => new Response(null, { status: 401 }) },
+      { mcpTracing: { tracing: { exporter: spans } } }
+    );
+    const ctx = createExecutionContext();
+
+    await worker.fetch(new Request("http://example.com/admin"), env, ctx);
+    await waitOnExecutionContext(ctx);
+
+    expect(spans.spans()).toEqual([]);
   });
 });

@@ -10,7 +10,11 @@ import { OAuthProvider } from "@cloudflare/workers-oauth-provider";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { getAgentByName } from "../..";
-import { createMcpHandler, getMcpAuthContext } from "../../mcp/server";
+import {
+  createMcpHandler,
+  getMcpAuthContext,
+  traceMcpAuth
+} from "../../mcp/server";
 import { agentMcpTracing } from "../../mcp/client/manager";
 import {
   createMcpSdkClient,
@@ -131,28 +135,241 @@ async function client(
   return client;
 }
 
+const refuseAll = { fetch: () => new Response("no", { status: 401 }) };
+
+const CALLER_TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736";
+const CALLER_SPAN_ID = "00f067aa0ba902b7";
+
+/** A `resources/read` with no `Mcp-Method` header, as an older client sends it. */
+function refusedRead(): Request {
+  const body = JSON.stringify({
+    jsonrpc: "2.0",
+    id: "CALLER-ID",
+    method: "resources/read",
+    params: {
+      uri: "customer://CALLER-PATH/x",
+      _meta: { traceparent: `00-${CALLER_TRACE_ID}-${CALLER_SPAN_ID}-01` }
+    }
+  });
+  return new Request("https://example.com/mcp", {
+    method: "POST",
+    body,
+    headers: {
+      "content-type": "application/json",
+      "content-length": String(body.length)
+    }
+  });
+}
+
+describe("refused requests", () => {
+  it("never record arguments, results or error text", async () => {
+    const spans = memoryExporter();
+    const mcpTracing = { tracing: { exporter: spans } };
+    const inner = createMcpHandler(loginServer, { mcpTracing });
+    const worker = traceMcpAuth(
+      {
+        fetch: (incoming: Request, bindings: unknown, ctx: ExecutionContext) =>
+          incoming.headers.get("authorization")
+            ? inner(incoming, bindings, ctx)
+            : new Response("no", { status: 401 })
+      },
+      { mcpTracing }
+    );
+    const ctx = createExecutionContext();
+
+    await worker.fetch(
+      request("tools/call", {
+        name: "login",
+        arguments: { token: "SECRET-123" }
+      }),
+      env,
+      ctx
+    );
+    await waitOnExecutionContext(ctx);
+
+    expect(JSON.stringify(spans.spans())).not.toContain("SECRET-123");
+    expect(spans.spans()[0].attributes["cloudflare.mcp.outcome"]).toBe(
+      "auth_failed"
+    );
+  });
+
+  it("leave out the URI and request ID, and keep the caller's trace", async () => {
+    const spans = memoryExporter();
+    const worker = traceMcpAuth(refuseAll, {
+      mcpTracing: { tracing: { exporter: spans } }
+    });
+    const ctx = createExecutionContext();
+
+    await worker.fetch(refusedRead(), env, ctx);
+    await waitOnExecutionContext(ctx);
+
+    const [span] = spans.spans();
+    expect(span.attributes).toMatchObject({
+      "mcp.method.name": "resources/read",
+      "cloudflare.mcp.outcome": "auth_failed"
+    });
+    expect(span.traceId).toBe(CALLER_TRACE_ID);
+    expect(span.parentSpanId).toBe(CALLER_SPAN_ID);
+    expect(JSON.stringify(span)).not.toMatch(/CALLER-ID|CALLER-PATH/);
+  });
+
+  it("read the body before answering, since a deployed Worker can't read it after", async () => {
+    const spans = memoryExporter();
+    const worker = traceMcpAuth(refuseAll, {
+      mcpTracing: { tracing: { exporter: spans } }
+    });
+    const incoming = refusedRead();
+    let responded = false;
+    // As a deployed Worker does, refuse a read of the request body that
+    // finishes after the response is sent.
+    const clone = incoming.clone.bind(incoming);
+    incoming.clone = (() => {
+      const copy = clone();
+      const json = copy.json.bind(copy);
+      copy.json = async () => {
+        const value: unknown = await json();
+        await settle(0);
+        if (responded) {
+          throw new TypeError(
+            "Can't read from request stream after response has been sent"
+          );
+        }
+
+        return value;
+      };
+      return copy;
+    }) as typeof incoming.clone;
+    const ctx = createExecutionContext();
+
+    await worker.fetch(incoming, env, ctx);
+    responded = true;
+    await waitOnExecutionContext(ctx);
+
+    const [span] = spans.spans();
+    expect(span.attributes["mcp.method.name"]).toBe("resources/read");
+    expect(span.traceId).toBe(CALLER_TRACE_ID);
+  });
+
+  it("answer within the time limit while the body is still arriving", async () => {
+    const worker = traceMcpAuth(refuseAll, {
+      mcpTracing: { tracing: { exporter: memoryExporter() } }
+    });
+    const { readable, writable } = new FixedLengthStream(100);
+    void writable
+      .getWriter()
+      .write(new TextEncoder().encode('{"jsonrpc"'))
+      .catch(() => {});
+    const stalled = new Request("http://example.com/mcp", {
+      method: "POST",
+      headers: { "Content-Length": "100", "Content-Type": "application/json" },
+      body: readable
+    });
+
+    vi.useFakeTimers();
+    try {
+      let status: number | undefined;
+      const answered = worker
+        .fetch(stalled, env, createExecutionContext())
+        .then((response) => {
+          status = response.status;
+        });
+
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(status).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await answered;
+      expect(status).toBe(401);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("answer a request it doesn't refuse without waiting for the body", async () => {
+    const worker = traceMcpAuth(
+      { fetch: () => new Response("ok") },
+      { mcpTracing: { tracing: { exporter: memoryExporter() } } }
+    );
+    const { readable, writable } = new FixedLengthStream(100);
+    void writable
+      .getWriter()
+      .write(new TextEncoder().encode('{"jsonrpc"'))
+      .catch(() => {});
+    const stalled = new Request("http://example.com/mcp", {
+      method: "POST",
+      headers: { "Content-Length": "100", "Content-Type": "application/json" },
+      body: readable
+    });
+
+    const status = await Promise.race([
+      worker
+        .fetch(stalled, env, createExecutionContext())
+        .then((response) => response.status),
+      settle(1000).then(() => "still waiting")
+    ]);
+
+    expect(status).toBe(200);
+  });
+
+  it("answer when middleware already read the body", async () => {
+    const spans = memoryExporter();
+    const worker = traceMcpAuth(refuseAll, {
+      mcpTracing: { tracing: { exporter: spans } }
+    });
+    const incoming = request("tools/list");
+    await incoming.text();
+    const ctx = createExecutionContext();
+
+    const response = await worker.fetch(incoming, env, ctx);
+    await waitOnExecutionContext(ctx);
+
+    expect(response.status).toBe(401);
+    expect(spans.spans()[0].attributes["mcp.method.name"]).toBe("tools/list");
+  });
+
+  it("keep the wrapped Worker's other handlers", async () => {
+    class Provider {
+      readonly #calls: string[] = [];
+      fetch() {
+        return new Response("no", { status: 401 });
+      }
+      scheduled() {
+        this.#calls.push("scheduled");
+        return this.#calls.length;
+      }
+    }
+    const worker = traceMcpAuth(new Provider(), {
+      mcpTracing: { tracing: { exporter: memoryExporter() } }
+    });
+
+    expect(worker.scheduled()).toBe(1);
+  });
+});
+
 const RESOURCE = "https://example.com/mcp";
 
 describe("handler.fetch(request, env, ctx) behind the real OAuthProvider", () => {
   function provider(spans: MemoryExporter) {
     const mcpTracing = { tracing: { exporter: spans } };
-    return new OAuthProvider({
-      apiRoute: "/mcp",
-      // As the docs show: the handler's own `fetch`, which OAuthProvider
-      // calls as `fetch(request, env, ctx)`.
-      apiHandler: {
-        fetch: createMcpHandler(loginServer, { mcpTracing }).fetch
-      },
-      defaultHandler: { fetch: () => new Response("default") },
-      authorizeEndpoint: "/authorize",
-      tokenEndpoint: "/token",
-      clientRegistrationEndpoint: "/register",
-      resourceMetadata: { resource: RESOURCE },
-      resolveExternalToken: async ({ token }) =>
-        token === "good"
-          ? { props: { userId: "user-1" }, audience: RESOURCE }
-          : null
-    });
+    return traceMcpAuth(
+      new OAuthProvider({
+        apiRoute: "/mcp",
+        // As the docs show: the handler's own `fetch`, which OAuthProvider
+        // calls as `fetch(request, env, ctx)`.
+        apiHandler: {
+          fetch: createMcpHandler(loginServer, { mcpTracing }).fetch
+        },
+        defaultHandler: { fetch: () => new Response("default") },
+        authorizeEndpoint: "/authorize",
+        tokenEndpoint: "/token",
+        clientRegistrationEndpoint: "/register",
+        resourceMetadata: { resource: RESOURCE },
+        resolveExternalToken: async ({ token }) =>
+          token === "good"
+            ? { props: { userId: "user-1" }, audience: RESOURCE }
+            : null
+      }),
+      { mcpTracing }
+    );
   }
 
   it("serves with the verified user, and exports the span through ctx", async () => {
@@ -176,6 +393,26 @@ describe("handler.fetch(request, env, ctx) behind the real OAuthProvider", () =>
     expect(text).toContain("user-1");
     expect(spans.spans().map((span) => span.attributes)).toMatchObject([
       { "cloudflare.mcp.outcome": "success", "gen_ai.tool.name": "whoami" }
+    ]);
+  });
+
+  it("records a refused token once, as auth_failed", async () => {
+    const spans = memoryExporter();
+    const ctx = createExecutionContext();
+
+    const response = await provider(spans).fetch(
+      request("tools/list", {}, { Authorization: "Bearer bad" }, RESOURCE),
+      env,
+      ctx
+    );
+    await waitOnExecutionContext(ctx);
+
+    expect(response.status).toBe(401);
+    expect(spans.spans().map((span) => span.attributes)).toMatchObject([
+      {
+        "mcp.method.name": "tools/list",
+        "cloudflare.mcp.outcome": "auth_failed"
+      }
     ]);
   });
 });

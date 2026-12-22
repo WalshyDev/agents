@@ -40,7 +40,8 @@ import { resolveMcpTracer } from "../../observability/mcp-tracing/recorder";
 import { agentMcpTracing } from "../client/manager";
 import {
   HTTP_NETWORK,
-  instrumentServerTransport
+  instrumentServerTransport,
+  markMcpHandled
 } from "../../observability/mcp-tracing/server";
 
 /**
@@ -633,6 +634,9 @@ export abstract class McpAgent<
         env: Env,
         ctx: ExecutionContext
       ): Promise<Response> {
+        // `traceMcpAuth` records refusals only for requests that never got here.
+        markMcpHandled(ctx);
+
         // Handle CORS preflight
         const corsResponse = handleCORS(request, corsOptions);
         if (corsResponse) {
@@ -750,6 +754,12 @@ export {
 } from "./handler-compat";
 
 export { getMcpAuthContext, type McpAuthContext } from "./auth-context";
+
+export {
+  traceMcpAuth,
+  type McpAuthHandler,
+  type TraceMcpAuthOptions
+} from "./trace-auth";
 
 export type {
   McpPayloadSetting,

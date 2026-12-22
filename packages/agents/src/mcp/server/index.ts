@@ -6,6 +6,11 @@ export {
   type StatelessMcpHandlerRequestOptions,
   type StatelessMcpServerInput
 } from "./handler-stateless";
+export {
+  traceMcpAuth,
+  type McpAuthHandler,
+  type TraceMcpAuthOptions
+} from "./trace-auth";
 export { getMcpAuthContext, type McpAuthContext } from "./auth-context";
 export type {
   McpPayloadSetting,

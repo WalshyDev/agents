@@ -196,7 +196,7 @@ createMcpHandler(() => createServer(), {
 - `redact` gets copies of the payloads being recorded and returns what to record instead. If it throws, no payload or error text is recorded.
 - `tracing: { exporter, content: false }` (or `toolCalls: false`) also turns payloads off.
 - `mcpTracing: false` turns tracing off.
-- A request refused for its credentials never reached a tool: its span records no arguments, result or error text, whatever these options say.
+- A request refused for its credentials or scopes never reached a tool: its span records no arguments, result or error text, whatever these options say.
 
 `McpAgent` takes the same object as its `mcpTracing` field, and `createLegacyMcpHandler` as its `mcpTracing` option. The agent's own MCP client follows the same field for its MCP spans. A tool's first `tools/call` is recorded on the agent's `execute_tool` span instead, under the agent's `tracing` settings: refer to [Tracing MCP calls](./mcp-client.md#tracing-mcp-calls). For a per-tool function in a class field, give the field its type, `mcpTracing: McpTracingSetting = { … }`. How an agent's settings combine for its MCP spans:
 
@@ -223,12 +223,34 @@ The types are `McpTracingOptions`, `McpTracingSetting`, `McpPayloads` and `McpPa
 
 A span ends when its response is sent, often after the handler has returned a streaming response. Tracing passes each request's spans to `ctx.waitUntil()` so they are exported after that, waiting at most 30 seconds. Call the handler as a Worker would, `handler(request, env, ctx)` or `handler.fetch(request, env, ctx)` (as `OAuthProvider` does), or pass the context to `handler.fetch(request, { ctx })`. Without a context, export is best effort: a span that ends after the response may be lost. Each request sends only its own spans and waits only for those.
 
+### Requests refused before the server
+
+`OAuthProvider` refuses a request without a valid token before `createMcpHandler` sees it. To record those refusals as `auth_failed` spans, wrap the provider with `traceMcpAuth`:
+
+```typescript
+import { createMcpHandler, traceMcpAuth } from "agents/mcp/server";
+
+export default traceMcpAuth(
+  new OAuthProvider({
+    apiRoute: "/mcp",
+    // `OAuthProvider` takes an object with `fetch`, and calls it as
+    // `fetch(request, env, ctx)`: the context reaches the handler for tracing.
+    apiHandler: { fetch: createMcpHandler(createServer).fetch }
+    // ...
+  })
+);
+```
+
+`traceMcpAuth` returns the provider's response at once when it isn't a refusal. For a refusal, it first reads a small JSON body (up to 64 KiB, waiting at most 5 seconds) to name the method and the caller's trace, since a Worker can't read the request once it has responded, then sends the span in `ctx.waitUntil()`. A refused request's span keeps the method, the client's name and the caller's trace, and leaves out the resource URI and JSON-RPC ID. An OAuth client's first request normally gets a 401 before it logs in, so a healthy server shows some `auth_failed` spans. A steady stream of them from one client, or from clients that never go on to succeed, is the thing to look into. It records a 401 or 403 on the MCP route (`route`, default `/mcp`) only when the MCP handler never saw the request; requests the handler serves are recorded by the handler, once. Give it the server's `mcpTracing` to send the spans to the same place. The wrapped provider keeps its other handlers. It works the same in front of `McpAgent.serve()`.
+
 ### Limits
 
 - A tool or prompt name is recorded only when the server has a handler for it, so clients cannot fill your traces with names of their choosing. JSON-RPC IDs are cut to 128 characters and resource URIs to 1,024.
 - Notifications are not recorded. `notifications/cancelled` ends the cancelled request's span with the outcome `cancelled`, as does the client going away while a streamed response is open. A client that disconnects before the response starts can leave no span: tracing does not keep the request alive, so it never keeps your tool running after its caller has gone.
 - A task-augmented request's span ends when the task's first response is sent, not when the task completes. `subscriptions/listen` is served before any server instance exists and is not recorded.
 - Tracing never fails a request. A span the binding refuses is dropped and reported at most once a minute: through the tracing's `onError` when you pass `tracing`, or on `console.warn` for the default `OTLP` binding. While a binding does not answer, the spans waiting for it are capped at 12 MiB per isolate, across all requests.
+- A request refused for its credentials or scopes is named from its body, and joins the caller's trace, only when the body is 64 KiB or smaller and comes with a `Content-Length`. Otherwise its span takes the method from the `Mcp-Method` header and starts a trace of its own.
+- A request `createMcpHandler` refuses for its `Host` or `Origin` header is not recorded, by the handler or by `traceMcpAuth`.
 - If you also turn on the MCP SDK's own OpenTelemetry instrumentation (`openTelemetry: true` on the server), each request is recorded twice; the Agents SDK warns once when it sees this.
 
 ## Authentication
