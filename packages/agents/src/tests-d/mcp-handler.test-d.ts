@@ -52,8 +52,9 @@ declare const authInfo: import("@modelcontextprotocol/server").AuthInfo;
 void highLevelHandler(request, workerEnv, workerCtx);
 void highLevelHandler.fetch(request);
 void highLevelHandler.fetch(request, { authInfo, parsedBody: {} });
-// @ts-expect-error Worker env/context belong on the callable, not fetch.
+// A Worker-style call, as OAuthProvider makes it, passes the context on.
 void highLevelHandler.fetch(request, workerEnv, workerCtx);
+void highLevelHandler.fetch(request, { ctx: workerCtx });
 void highLevelHandler.notify.toolsChanged;
 void highLevelHandler.notify.promptsChanged;
 void highLevelHandler.notify.resourcesChanged;

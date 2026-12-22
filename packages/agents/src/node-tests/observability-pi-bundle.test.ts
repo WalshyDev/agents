@@ -45,7 +45,8 @@ describe("agents/observability/pi bundle", () => {
       "cloudflare:workers",
       "node:async_hooks"
     ]);
-    // Fail if the entry point grows past where it is by much.
-    expect(bytes).toBeLessThan(41_500);
+    // Fail if the entry point grows past where it is by much. MCP tracing
+    // adds span links, and the tool span's context for the MCP client.
+    expect(bytes).toBeLessThan(42_000);
   });
 });

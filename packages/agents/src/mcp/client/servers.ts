@@ -166,7 +166,8 @@ export class ServerController {
         },
         elicitationHandlers: this.elicitation.scopedTo(id),
         capabilitySeed,
-        discoverResult: options.discoverResult
+        discoverResult: options.discoverResult,
+        tracer: this.ctx.tracer()
       }
     );
     this.ctx.connections[id] = conn;

@@ -40,7 +40,7 @@ import {
 import type { CORSOptions } from "../types";
 
 /** Sentinel id used when replaying the persisted initialize request. */
-const RESTORE_REQUEST_ID = "__worker_transport_restore__";
+export const RESTORE_REQUEST_ID = "__worker_transport_restore__";
 
 /**
  * Pluggable storage adapter for persisting `WorkerTransport` state across

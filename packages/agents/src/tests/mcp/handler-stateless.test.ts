@@ -515,7 +515,8 @@ describe("createMcpHandler SDK v2", () => {
 
     expect(typeof handler.fetch).toBe("function");
     expect(handler.length).toBe(3);
-    expect(handler.fetch.length).toBe(2);
+    // fetch(request, options) or, as a Worker, fetch(request, env, ctx).
+    expect(handler.fetch.length).toBe(3);
     expect(typeof handler.notify.toolsChanged).toBe("function");
     expect(typeof handler.notify.promptsChanged).toBe("function");
     expect(typeof handler.notify.resourcesChanged).toBe("function");

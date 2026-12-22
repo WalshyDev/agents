@@ -36,6 +36,12 @@ import {
   RPCServerTransport,
   type RPCServerTransportOptions
 } from "../rpc-server";
+import { resolveMcpTracer } from "../../observability/mcp-tracing/recorder";
+import { agentMcpTracing } from "../client/manager";
+import {
+  HTTP_NETWORK,
+  instrumentServerTransport
+} from "../../observability/mcp-tracing/server";
 
 /**
  * @deprecated McpAgent is feature-frozen. Migrate to an SDK v2 factory with
@@ -322,6 +328,38 @@ export abstract class McpAgent<
     await server.connect(this._transport);
 
     await this.reinitializeServer();
+    await this._traceTransport(this._transport, server);
+  }
+
+  /**
+   * Records a SERVER span for each request the transport receives. Runs
+   * after the stored initialize is replayed, so the replay records nothing.
+   */
+  private async _traceTransport(
+    transport: Transport,
+    server: McpServer | Server
+  ): Promise<void> {
+    try {
+      // The agent's one policy, as its MCP client resolves it: `mcpTracing`,
+      // or its `tracing` with that tracing's content settings. The tracer
+      // serves this object, whose requests share its I/O context.
+      const tracer = resolveMcpTracer(agentMcpTracing(this), this.env);
+      if (tracer === undefined) return;
+
+      instrumentServerTransport(transport, {
+        tracer: () => tracer,
+        server,
+        network: this.getTransportType() === "rpc" ? undefined : HTTP_NETWORK,
+        sessionId: () => this.getSessionId(),
+        initialize: await this.getInitializeRequest(),
+        waitUntil: () => (promise) => this.ctx.waitUntil(promise)
+      });
+    } catch (error) {
+      console.warn(
+        "agents: MCP tracing is misconfigured and was skipped:",
+        error
+      );
+    }
   }
 
   /** Validates new WebSocket connections. */
@@ -712,6 +750,13 @@ export {
 } from "./handler-compat";
 
 export { getMcpAuthContext, type McpAuthContext } from "./auth-context";
+
+export type {
+  McpPayloadSetting,
+  McpPayloads,
+  McpTracingOptions,
+  McpTracingSetting
+} from "../../observability/mcp-tracing/recorder";
 
 export { DurableObjectEventStore } from "./event-store";
 export type { ClearableEventStore } from "./transport";

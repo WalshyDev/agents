@@ -12,6 +12,16 @@ import { LifecycleCapability } from "../../lifecycle/capability";
 import type { CapabilityRequestContext } from "../../lifecycle/capability-runner";
 import type { MCPObservabilityEvent } from "../../observability/mcp";
 import { describeMcpToolCall } from "../../observability/mcp-tool-call";
+import {
+  AGENT_RECORDING,
+  resolveMcpTracer,
+  type AgentMcpTracingOptions,
+  type McpTracingOptions,
+  type McpTracingSetting
+} from "../../observability/mcp-tracing/recorder";
+import type { TracingContent } from "../../observability/otlp/recording";
+import { recordingOf } from "../../observability/otlp/tracing";
+import type { TracingConfig } from "../../observability/otlp/tracing";
 import { RPC_DO_PREFIX } from "../rpc";
 import { MCPAIToolConverter, type MCPAIToolSet } from "./ai-tools";
 import { AuthorizationController } from "./authorization";
@@ -130,6 +140,7 @@ export class MCPClientManager extends LifecycleCapability {
       removing: new Set(),
       env: options.env,
       createAuthProvider: options.createAuthProvider,
+      tracer: () => mcpClientTracer(options),
       observability: this._onObservabilityEvent,
       // Outside any lane, so a listener that starts connection work queues
       // it instead of running it inside the work that changed the state.
@@ -636,4 +647,113 @@ export class MCPClientManager extends LifecycleCapability {
       filter
     );
   }
+}
+
+/** The client's MCP tracer, or `undefined` when tracing is off. */
+function mcpClientTracer(options: MCPClientManagerOptions) {
+  try {
+    const setting =
+      typeof options.mcpTracing === "function"
+        ? options.mcpTracing()
+        : options.mcpTracing;
+    return resolveMcpTracer(setting, options.env);
+  } catch (error) {
+    console.warn(
+      "agents: MCP tracing is misconfigured and was skipped:",
+      error
+    );
+    return undefined;
+  }
+}
+
+/**
+ * @internal Set as a static on an Agent class whose `tracing` field chooses
+ * where its spans go (Think, AIChatAgent): left unset, that agent traces
+ * natively, so its MCP client records no OTLP spans either.
+ */
+export const DECLARES_TRACING: unique symbol = Symbol.for(
+  "cloudflare.agents.declaresTracing"
+);
+
+/** @internal Whether `agent`'s class sets {@link DECLARES_TRACING}. */
+export function declaresTracing(agent: object): boolean {
+  const constructor = agent.constructor as unknown as
+    | Record<symbol, unknown>
+    | undefined;
+  return constructor?.[DECLARES_TRACING] === true;
+}
+
+/** The fields of an agent that decide how its MCP client traces. */
+type TracingFields = {
+  readonly mcpTracing?: unknown;
+  readonly tracing?: unknown;
+  readonly storeTools?: unknown;
+};
+
+/**
+ * @internal How `agent` records MCP spans, one policy for its MCP client and
+ * an `McpAgent`'s server:
+ * - `mcpTracing: false` records nothing;
+ * - Think and AIChatAgent with `tracing` unset trace natively and record no
+ *   MCP spans, unless `mcpTracing` is set;
+ * - spans go to `mcpTracing.tracing`, else to the agent's `tracing`, else
+ *   to the defaults;
+ * - wherever they go, the agent's `tracing` content settings (`content`,
+ *   `toolCalls`, `errors`) hold, with `storeTools` filling in only what
+ *   they leave unset. Only an explicit `mcpTracing.storeArguments` or
+ *   `storeResults` overrides them.
+ */
+export function agentMcpTracing(agent: object): McpTracingSetting | undefined {
+  const fields = agent as TracingFields;
+  if (fields.mcpTracing === false) {
+    return false;
+  }
+
+  const tracing = tracingConfigOf(fields.tracing);
+  const explicit = isRecord(fields.mcpTracing)
+    ? (fields.mcpTracing as McpTracingOptions)
+    : undefined;
+  if (
+    explicit === undefined &&
+    fields.mcpTracing !== true &&
+    tracing === undefined &&
+    declaresTracing(agent)
+  ) {
+    return false;
+  }
+
+  const storeTools =
+    typeof fields.storeTools === "boolean" ? fields.storeTools : undefined;
+  const recording = tracing === undefined ? undefined : contentOf(tracing);
+  if (
+    explicit === undefined &&
+    tracing === undefined &&
+    storeTools === undefined
+  ) {
+    return undefined;
+  }
+
+  const options: AgentMcpTracingOptions = {
+    ...explicit,
+    ...(explicit?.tracing === undefined &&
+      tracing !== undefined && { tracing }),
+    [AGENT_RECORDING]: { recording, storeTools }
+  };
+  return options;
+}
+
+/** `value` when it is a tracing or a tracing's options. */
+function tracingConfigOf(value: unknown): TracingConfig | undefined {
+  return isRecord(value) && ("exporter" in value || "tracer" in value)
+    ? (value as TracingConfig)
+    : undefined;
+}
+
+/** The content settings of a tracing, or of a tracing's options. */
+function contentOf(tracing: TracingConfig): TracingContent {
+  return "tracer" in tracing ? recordingOf(tracing) : tracing;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
 }

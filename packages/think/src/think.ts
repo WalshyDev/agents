@@ -249,7 +249,8 @@ import {
   moveReleaseStreams,
   originContext,
   recordingOf,
-  resolveTracing
+  resolveTracing,
+  DECLARES_TRACING
 } from "agents/internal";
 import {
   WORKFLOW_NOTIFICATION_SINK,
@@ -1043,6 +1044,9 @@ export class Think<
    * native tracing. OTLP records content unless you set `content: false`.
    */
   tracing?: TracingConfig;
+
+  /** @internal Unset `tracing` keeps this agent's MCP client off OTLP too. */
+  static readonly [DECLARES_TRACING] = true;
 
   /** Store model input/output on `chat` spans. */
   storeMessages?: boolean;

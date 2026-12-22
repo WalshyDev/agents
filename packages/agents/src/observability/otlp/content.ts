@@ -541,7 +541,12 @@ export type PayloadAttributes = {
 export function fitPayloads(
   name: string,
   attributes: SpanAttributeValues,
-  payloads: { arguments?: unknown; result?: string },
+  payloads: {
+    arguments?: unknown;
+    /** The arguments already as JSON text, in place of `arguments`. */
+    argumentsJson?: string;
+    result?: string;
+  },
   budget = MAX_SPAN_BYTES
 ): PayloadAttributes {
   let left = budget - spanBytes(name, attributes);
@@ -564,9 +569,10 @@ export function fitPayloads(
 
   const result: PayloadAttributes = {};
   const args =
-    payloads.arguments === undefined
+    payloads.argumentsJson ??
+    (payloads.arguments === undefined
       ? undefined
-      : measureJSON(payloads.arguments, left);
+      : measureJSON(payloads.arguments, left));
 
   if (args !== undefined)
     result[CONTENT_ATTR.toolArguments] = fit(CONTENT_ATTR.toolArguments, args);

@@ -12,6 +12,11 @@ import { openApiMcpServer } from "@cloudflare/codemode/mcp";
 import { z } from "zod";
 import { McpAgent } from "../../mcp/index.ts";
 import {
+  memoryExporter,
+  type MemoryExporter
+} from "../../observability/otlp/otlp.ts";
+import type { McpTracingSetting } from "../../observability/mcp-tracing/recorder.ts";
+import {
   Agent,
   callable,
   getCurrentAgent,
@@ -1320,4 +1325,75 @@ export class TestConnectionUriAgent extends Agent {
       requestUrl: request?.url ?? null
     };
   }
+}
+
+/**
+ * Spans of each traced McpAgent, by instance name. Kept outside the object,
+ * so they survive the object restarting in this isolate.
+ */
+const tracedMcpAgentSpans = new Map<string, MemoryExporter>();
+
+/** An McpAgent that records its MCP spans in memory, for tracing tests. */
+export class TestTracedMcpAgent extends McpAgent<Cloudflare.Env> {
+  server = new McpServer({ name: "traced", version: "2.0.0" });
+  mcpTracing: McpTracingSetting | undefined = {
+    tracing: {
+      exporter: {
+        ingest: (payload: Parameters<MemoryExporter["ingest"]>[0]) =>
+          this.spans.ingest(payload)
+      }
+    }
+  };
+
+  get spans(): MemoryExporter {
+    let spans = tracedMcpAgentSpans.get(this.name);
+    if (spans === undefined) {
+      spans = memoryExporter();
+      tracedMcpAgentSpans.set(this.name, spans);
+    }
+    return spans;
+  }
+
+  /** Reset this object, as a crash or a code update would. */
+  crashForTest(): void {
+    this.ctx.abort("restarted by test");
+  }
+
+  async init() {
+    this.server.registerTool(
+      "echo",
+      { inputSchema: { text: z.string() } },
+      async ({ text }): Promise<CallToolResult> => ({
+        content: [{ type: "text", text }]
+      })
+    );
+    this.server.registerTool(
+      "slow",
+      { inputSchema: { ms: z.number() } },
+      async ({ ms }): Promise<CallToolResult> => {
+        await new Promise((resolve) => setTimeout(resolve, ms));
+        return { content: [{ type: "text", text: `waited ${ms}ms` }] };
+      }
+    );
+  }
+
+  /** The spans exported so far. */
+  getTraceSpans() {
+    return this.spans.spans();
+  }
+}
+
+/**
+ * A traced McpAgent that sets only `tracing`, with content off, and no
+ * `mcpTracing`: its MCP spans must record no payloads.
+ */
+export class TestContentOffMcpAgent extends TestTracedMcpAgent {
+  mcpTracing = undefined;
+  tracing = {
+    exporter: {
+      ingest: (payload: Parameters<MemoryExporter["ingest"]>[0]) =>
+        this.spans.ingest(payload)
+    },
+    content: false
+  };
 }

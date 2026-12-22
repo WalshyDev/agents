@@ -537,6 +537,32 @@ async function chat(prompt: string) {
 
 > **Note:** Use `this.mcp.listTools()` or `getMcpServers().tools` for discovery and inspection. Call `this.mcp.getAITools()` only when preparing tools for the AI SDK because it converts each MCP input and output JSON Schema to Zod.
 
+### Tracing MCP calls
+
+With the `otlp` binding and the `agents` dataset turned on (refer to [Trace requests](./mcp-servers.md#trace-requests)), every request the MCP client sends through the SDK client's `request()` records an OpenTelemetry CLIENT span, and carries the span's context to the server as `traceparent` in `_meta`. A server traced with the Agents SDK, or any server that reads `_meta.traceparent`, then records its span in the same trace. `server/discover`, which the SDK sends outside `request()`, is not recorded.
+
+**Tool arguments and results are recorded by default**, as on servers. The agent's `mcpTracing` field sets the policy for its MCP spans:
+
+```typescript
+class MyAgent extends Agent<Env> {
+  mcpTracing = { storeArguments: false, storeResults: false }; // or false
+}
+```
+
+How an agent's settings combine for its MCP spans:
+
+- Spans go to `mcpTracing.tracing`, else to the agent's `tracing`, else to `env.OTLP`.
+- The agent's `tracing` content settings (`content`, `toolCalls`, `errors`) apply wherever the spans go, including when `mcpTracing` names another destination.
+- `storeTools` fills in only what those leave unset: it can turn payloads off, never back on.
+- Only an explicit `storeArguments` or `storeResults` on `mcpTracing` overrides them. `maxPayloadBytes` and `redact` never turn recording on.
+- `mcpTracing = false` records nothing. Think and `AIChatAgent` with `tracing` unset trace natively and record no MCP spans unless `mcpTracing` is set.
+
+`MCPClientManager` takes the same object as its `mcpTracing` option.
+
+A tool's first `tools/call`, from `getAITools()` or `this.mcp.callTool()`, records no CLIENT span when the agent traces the tool's `execute_tool` span to the same sink: that span describes the request, and its context goes to the server as `traceparent`. A `traceparent` the caller set in `_meta` goes to the server unchanged instead. Spans going to another sink are linked instead of nested. Refer to [MCP tracing](./observability.md#mcp-tracing).
+
+**`mcpTracing` doesn't apply to that first call.** The `execute_tool` span is the agent's, so it records the tool's arguments and result under the agent's `tracing` settings, and `storeArguments`, `storeResults`, `redact` and `mcpTracing = false` don't reach it. To stop recording them there too, set `toolCalls: false` on the agent's `tracing`, and `errors: false` to leave out a failed call's error text, which that span records in its status. `content: false` turns off both. On Think and `AIChatAgent`, `storeTools = false` does the same as `toolCalls: false`.
+
 ### AI tool schema conversion lifetime
 
 `getAITools()` reuses converted schemas while a live connection keeps the same current catalog. Repeated filtered or unfiltered calls still return fresh tool records and execute closures. Connections excluded by a filter are not converted.

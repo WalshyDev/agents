@@ -150,6 +150,87 @@ Pass `allowedOriginHostnames: "*"` only when equivalent Origin validation runs i
 
 Use the returned handler's `notify` methods, such as `handler.notify.toolsChanged()`, to publish list and resource changes. Notifications are isolate-local: they do not reach subscriptions in other Worker isolates. See the [handler notification API](https://developers.cloudflare.com/agents/model-context-protocol/apis/handler-api/#publish-list-and-resource-changes) for the available methods.
 
+## Trace requests
+
+`createMcpHandler` records one OpenTelemetry span for each MCP request it serves and sends it through the `otlp` binding. To turn it on, add the binding to `cloudflare.config.ts`, and turn on the `agents` dataset in [Observability settings](https://dash.cloudflare.com?to=/:account/observability/settings):
+
+```ts
+import { bindings, defineConfig } from "cf/config";
+
+export default defineConfig({
+  worker: {
+    // ...your existing settings
+    env: {
+      OTLP: bindings.otlp()
+    }
+  }
+});
+```
+
+Each span follows the [OpenTelemetry MCP semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/mcp/README.md): it is named `tools/call search_docs`, `tools/list` and so on, and records the method, the tool or prompt, the protocol version, the client's name and version, the outcome, and the size of the response. A client that sends `traceparent` in `_meta` (as the Agents SDK MCP client does) gets the server's span in its own trace; a caller that marks its trace unsampled (`-00`) gets no span. Refer to [MCP tracing](./observability.md#mcp-tracing) for every attribute.
+
+### What is recorded
+
+**Tool arguments and results are recorded by default.** Every `tools/call` span carries the arguments the caller sent and the result your tool returned, each cut to 64 KiB, and a failed call's error text, cut to 500 characters. They can hold personal data or secrets your callers pass to tools. Resource URIs are recorded without a user name, password, query string or fragment, here and in error text.
+
+To record less, set `mcpTracing`:
+
+```typescript
+createMcpHandler(() => createServer(), {
+  mcpTracing: {
+    tracing: { exporter: env.OTLP }, // or an otlpTracing() to share
+    storeArguments: false, // leave out gen_ai.tool.call.arguments
+    storeResults: (toolName) => toolName !== "get_customer", // per tool
+    redact: (toolName, { arguments: args, result, error }) => ({
+      arguments: { ...(args as object), apiKey: "[redacted]" },
+      result,
+      error
+    }),
+    maxPayloadBytes: 16 * 1024 // default 64 KiB
+  }
+});
+```
+
+- `storeArguments` and `storeResults` take `true`, `false`, or a function of the tool's name.
+- Error text counts as part of a result, for every request: a handler can fill it with what it was given, such as a prompt's arguments. It follows `storeResults` and goes through `redact` (asked with the tool's or prompt's name, or the method). With results off, a failed request records only its error class.
+- `redact` gets copies of the payloads being recorded and returns what to record instead. If it throws, no payload or error text is recorded.
+- `tracing: { exporter, content: false }` (or `toolCalls: false`) also turns payloads off.
+- `mcpTracing: false` turns tracing off.
+- A request refused for its credentials never reached a tool: its span records no arguments, result or error text, whatever these options say.
+
+`McpAgent` takes the same object as its `mcpTracing` field, and `createLegacyMcpHandler` as its `mcpTracing` option. The agent's own MCP client follows the same field for its MCP spans. A tool's first `tools/call` is recorded on the agent's `execute_tool` span instead, under the agent's `tracing` settings: refer to [Tracing MCP calls](./mcp-client.md#tracing-mcp-calls). For a per-tool function in a class field, give the field its type, `mcpTracing: McpTracingSetting = { … }`. How an agent's settings combine for its MCP spans:
+
+- Spans go to `mcpTracing.tracing`, else to the agent's `tracing`, else to `env.OTLP`.
+- The agent's `tracing` content settings (`content`, `toolCalls`, `errors`) apply wherever the spans go, including when `mcpTracing` names another destination.
+- `storeTools` fills in only what those leave unset: it can turn payloads off, never back on.
+- Only an explicit `storeArguments` or `storeResults` on `mcpTracing` overrides them. `maxPayloadBytes` and `redact` never turn recording on.
+- `mcpTracing = false` records nothing. Think and `AIChatAgent` with `tracing` unset trace natively and record no MCP spans unless `mcpTracing` is set.
+
+```typescript
+export class MyMCP extends McpAgent<Env> {
+  server = new McpServer({ name: "support", version: "1.0.0" });
+  mcpTracing = { storeArguments: false, storeResults: false };
+
+  async init() {
+    // register tools
+  }
+}
+```
+
+The types are `McpTracingOptions`, `McpTracingSetting`, `McpPayloads` and `McpPayloadSetting`, from `agents/mcp/server`, `agents/mcp` and `agents/mcp/client`.
+
+### Flushing spans
+
+A span ends when its response is sent, often after the handler has returned a streaming response. Tracing passes each request's spans to `ctx.waitUntil()` so they are exported after that, waiting at most 30 seconds. Call the handler as a Worker would, `handler(request, env, ctx)` or `handler.fetch(request, env, ctx)` (as `OAuthProvider` does), or pass the context to `handler.fetch(request, { ctx })`. Without a context, export is best effort: a span that ends after the response may be lost. Each request sends only its own spans and waits only for those.
+
+### Limits
+
+- A tool or prompt name is recorded only when the server has a handler for it, so clients cannot fill your traces with names of their choosing. JSON-RPC IDs are cut to 128 characters and resource URIs to 1,024.
+- Notifications are not recorded. `notifications/cancelled` ends the cancelled request's span with the outcome `cancelled`, as does the client going away while a streamed response is open. A client that disconnects before the response starts can leave no span: tracing does not keep the request alive, so it never keeps your tool running after its caller has gone.
+- A task-augmented request's span ends when the task's first response is sent, not when the task completes. `subscriptions/listen` is served before any server instance exists and is not recorded.
+- Tracing never fails a request. A span the binding refuses is dropped and reported at most once a minute: through the tracing's `onError` when you pass `tracing`, or on `console.warn` for the default `OTLP` binding. While a binding does not answer, the spans waiting for it are capped at 12 MiB per isolate, across all requests.
+- If you also turn on the MCP SDK's own OpenTelemetry instrumentation (`openTelemetry: true` on the server), each request is recorded twice; the Agents SDK warns once when it sees this.
+
 ## Authentication
 
 Wrap the handler with `OAuthProvider` from `@cloudflare/workers-oauth-provider` to require OAuth 2.1. The provider serves the authorization, token, and registration endpoints and validates Bearer tokens on `/mcp`:

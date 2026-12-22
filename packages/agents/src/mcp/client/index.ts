@@ -43,3 +43,9 @@ export type {
   MCPClientOAuthResult
 } from "./oauth-callback";
 export { MCP_SERVER_ID_MAX_LENGTH, normalizeServerId } from "./url-policy";
+export type {
+  McpPayloadSetting,
+  McpPayloads,
+  McpTracingOptions,
+  McpTracingSetting
+} from "../../observability/mcp-tracing/recorder";

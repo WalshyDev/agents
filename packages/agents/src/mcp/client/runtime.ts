@@ -10,6 +10,10 @@ import {
 } from "@modelcontextprotocol/client";
 import { CfWorkerJsonSchemaValidator } from "@modelcontextprotocol/client/validators/cf-worker";
 import type { McpClientOptions } from "../types";
+import {
+  instrumentClient,
+  type ClientTracing
+} from "../../observability/mcp-tracing/client";
 
 class CompatibleWorkerJsonSchemaValidator
   extends CfWorkerJsonSchemaValidator
@@ -115,7 +119,8 @@ export function createMcpSdkClient(
   options: NonNullable<McpClientOptions>,
   capabilitySeed: ClientCapabilities | undefined,
   handlerModes: { form?: unknown; url?: unknown } | undefined,
-  callbacks: CatalogCallbacks
+  callbacks: CatalogCallbacks,
+  tracing?: Omit<ClientTracing, "client">
 ): { client: Client; elicitationEnabled: boolean } {
   const elicitation = advertisedElicitation(
     options,
@@ -131,5 +136,13 @@ export function createMcpSdkClient(
     },
     listChanged: listChangedHandlers(options.listChanged, callbacks)
   });
+
+  if (tracing !== undefined) {
+    instrumentClient(client, {
+      ...tracing,
+      client: { name: info.name, version: info.version }
+    });
+  }
+
   return { client, elicitationEnabled: elicitation !== undefined };
 }

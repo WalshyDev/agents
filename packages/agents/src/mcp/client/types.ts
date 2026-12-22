@@ -1,4 +1,5 @@
 import type { ElicitRequest, ElicitResult } from "@modelcontextprotocol/client";
+import type { McpTracingSetting } from "../../observability/mcp-tracing/recorder";
 import type { RetryOptions } from "../../retries";
 import type { McpClientOptions } from "../types";
 import type { MCPConnectionState, MCPTransportOptions } from "./connection";
@@ -107,6 +108,20 @@ export type MCPClientManagerOptions = {
 
   /** Construct the OAuth provider used for a persisted HTTP server. */
   readonly createAuthProvider?: (callbackUrl: string) => AgentMcpOAuthProvider;
+
+  /**
+   * How the client records MCP spans: `McpTracingOptions` (where spans go,
+   * and which tool payloads to record), or `false` for none. A function is
+   * asked each time a connection is made. Default: `env.OTLP`, when `env`
+   * has an `otlp` binding named `OTLP`, recording tool arguments and
+   * results. Each request records one CLIENT span and sends its context as
+   * `_meta.traceparent`, except a tool's first `callTool()`, which the
+   * tool's `execute_tool` span describes under the agent's own tracing
+   * settings. This setting doesn't apply to that call.
+   */
+  readonly mcpTracing?:
+    | McpTracingSetting
+    | (() => McpTracingSetting | undefined);
 };
 
 /**

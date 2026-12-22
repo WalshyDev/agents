@@ -1,13 +1,30 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
+  RESTORE_REQUEST_ID,
   WorkerTransport,
   type WorkerTransportOptions
 } from "./worker-transport";
 import { runWithAuthContext, type McpAuthContext } from "./auth-context";
+import {
+  resolveMcpTracer,
+  type McpTracer,
+  type McpTracingSetting
+} from "../../observability/mcp-tracing/recorder";
+import {
+  HTTP_NETWORK,
+  instrumentServerTransport
+} from "../../observability/mcp-tracing/server";
 
 /** Options for the retained SDK v1, sessionful handler. */
 export interface CreateLegacyMcpHandlerOptions extends WorkerTransportOptions {
+  /**
+   * How the server records MCP spans (`McpTracingOptions`), or `false` for
+   * none. Default: `env.OTLP`, when bound, recording tool arguments and
+   * results.
+   */
+  mcpTracing?: McpTracingSetting;
   /** Exact route handled by this handler. @default "/mcp" */
   route?: string;
   /** Application props exposed through {@link getMcpAuthContext}. */
@@ -39,12 +56,21 @@ export function createLegacyMcpHandler(
     route: _route,
     authContext,
     transport: providedTransport,
+    mcpTracing,
     ...transportOptions
   } = options;
+  // The transport outlives a request. Each request records through a tracer
+  // of its own, read from here, so no request sends another's spans.
+  const checkedTransports = new WeakSet<WorkerTransport>();
+  const tracedTransports = new WeakSet<WorkerTransport>();
+  const requestTrace = new AsyncLocalStorage<{
+    readonly tracer: McpTracer | undefined;
+    readonly waitUntil: (promise: Promise<unknown>) => void;
+  }>();
 
   return async (
     request: Request,
-    _env: unknown,
+    env: unknown,
     ctx: ExecutionContext
   ): Promise<Response> => {
     const url = new URL(request.url);
@@ -76,7 +102,32 @@ export function createLegacyMcpHandler(
       await server.connect(transport);
     }
 
-    const handleRequest = () => transport.handleRequest(request);
+    // A transport is looked at once; tracing costs nothing when it's off.
+    if (!checkedTransports.has(transport)) {
+      checkedTransports.add(transport);
+      if (tracerFor(mcpTracing, env) !== undefined) {
+        tracedTransports.add(transport);
+        instrumentServerTransport(transport, {
+          tracer: () => requestTrace.getStore()?.tracer,
+          server,
+          network: HTTP_NETWORK,
+          replayed: (message) =>
+            (message as { id?: unknown }).id === RESTORE_REQUEST_ID,
+          waitUntil: () => requestTrace.getStore()?.waitUntil
+        });
+      }
+    }
+
+    const handleRequest = () =>
+      tracedTransports.has(transport)
+        ? requestTrace.run(
+            {
+              tracer: tracerFor(mcpTracing, env),
+              waitUntil: (promise) => ctx.waitUntil(promise)
+            },
+            () => transport.handleRequest(request)
+          )
+        : transport.handleRequest(request);
     try {
       return resolvedAuthContext
         ? await runWithAuthContext(resolvedAuthContext, handleRequest)
@@ -97,4 +148,20 @@ export function createLegacyMcpHandler(
       );
     }
   };
+}
+
+/** A tracer for one request, or `undefined` when MCP tracing is off. */
+function tracerFor(
+  options: McpTracingSetting | undefined,
+  env: unknown
+): McpTracer | undefined {
+  try {
+    return resolveMcpTracer(options, env);
+  } catch (error) {
+    console.warn(
+      "agents: MCP tracing is misconfigured and was skipped:",
+      error
+    );
+    return undefined;
+  }
 }

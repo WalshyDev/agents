@@ -163,7 +163,8 @@
     "ResolvedChatRecoveryConfig",
     "SaveMessagesOptions",
     "SaveMessagesResult",
-    "SkippedTurnReason"
+    "SkippedTurnReason",
+    "AIChatAgent.mcpTracing"
   ],
   "@cloudflare/ai-chat/ai-chat-v5-migration": [
     "analyzeCorruption",
@@ -805,7 +806,8 @@
     "TurnTrigger",
     "TypedToolCall",
     "TypedToolResult",
-    "WaitForSubmissionOptions"
+    "WaitForSubmissionOptions",
+    "Think.mcpTracing"
   ],
   "@cloudflare/think/extensions": [
     "createBridgeProvider",
@@ -1059,7 +1061,8 @@
     "toMessengerAuthor",
     "toMessengerMessage",
     "toMessengerThread",
-    "toMessengerUserMessage"
+    "toMessengerUserMessage",
+    "ThinkMessengerStateAgent.mcpTracing"
   ],
   "@cloudflare/think/messengers/telegram": [
     "default",
@@ -1737,7 +1740,8 @@
     "SubAgentStub",
     "TransportType",
     "unstable_callable",
-    "WSMessage"
+    "WSMessage",
+    "Agent.mcpTracing"
   ],
   "agents/agent-tools": [
     "agentTool",
@@ -2168,7 +2172,8 @@
     "ChatSdkStateParent",
     "createChatSdkState",
     "defaultKeyShard",
-    "defaultThreadShard"
+    "defaultThreadShard",
+    "ChatSdkStateAgent.mcpTracing"
   ],
   "agents/chat/react": [
     "AgentConnection",
@@ -3305,7 +3310,12 @@
     "WorkerTransport.sessionId",
     "WorkerTransport.start",
     "WorkerTransport.started",
-    "WorkerTransportOptions"
+    "WorkerTransportOptions",
+    "McpAgent.mcpTracing",
+    "McpPayloads",
+    "McpPayloadSetting",
+    "McpTracingOptions",
+    "McpTracingSetting"
   ],
   "agents/mcp/client": [
     "ElicitRequest",
@@ -3415,7 +3425,11 @@
     "RPCClientTransport.sessionId",
     "RPCClientTransport.setProtocolVersion",
     "RPCClientTransport.start",
-    "RPCClientTransportOptions"
+    "RPCClientTransportOptions",
+    "McpPayloads",
+    "McpPayloadSetting",
+    "McpTracingOptions",
+    "McpTracingSetting"
   ],
   "agents/mcp/do-oauth-client-provider": [
     "AgentMcpOAuthProvider",
@@ -3470,7 +3484,12 @@
     "getMcpAuthContext",
     "McpAuthContext",
     "StatelessMcpHandler",
-    "StatelessMcpServerInput"
+    "StatelessMcpServerInput",
+    "StatelessMcpHandlerRequestOptions",
+    "McpPayloads",
+    "McpPayloadSetting",
+    "McpTracingOptions",
+    "McpTracingSetting"
   ],
   "agents/models/ai-sdk": [
     "AI",

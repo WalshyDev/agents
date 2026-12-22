@@ -18,6 +18,8 @@ export default defineConfig({
     ],
     entrypoint: "worker.ts",
     env: {
+      // For tests that run the real OAuthProvider in front of an MCP handler.
+      OAUTH_KV: bindings.kv(),
       CapabilityHarnessObject: bindings.durableObject({
         worker: name,
         exportName: "CapabilityHarnessObject"
@@ -157,6 +159,18 @@ export default defineConfig({
       TestCodemodeMcpAgent: bindings.durableObject({
         worker: name,
         exportName: "TestCodemodeMcpAgent"
+      }),
+      TestTracedMcpAgent: bindings.durableObject({
+        worker: name,
+        exportName: "TestTracedMcpAgent"
+      }),
+      BurstMcpAgent: bindings.durableObject({
+        worker: name,
+        exportName: "BurstMcpAgent"
+      }),
+      TestContentOffMcpAgent: bindings.durableObject({
+        worker: name,
+        exportName: "TestContentOffMcpAgent"
       }),
       EmailAgent: bindings.durableObject({
         worker: name,
@@ -568,6 +582,9 @@ export default defineConfig({
       PlainMcpClientObject: exports.durableObject({ storage: "sqlite" }),
       TestMcpAgent: exports.durableObject({ storage: "sqlite" }),
       TestCodemodeMcpAgent: exports.durableObject({ storage: "sqlite" }),
+      TestTracedMcpAgent: exports.durableObject({ storage: "sqlite" }),
+      BurstMcpAgent: exports.durableObject({ storage: "sqlite" }),
+      TestContentOffMcpAgent: exports.durableObject({ storage: "sqlite" }),
       TestEmailAgent: exports.durableObject({ storage: "sqlite" }),
       TestCaseSensitiveAgent: exports.durableObject({ storage: "sqlite" }),
       TestUserNotificationAgent: exports.durableObject({ storage: "sqlite" }),

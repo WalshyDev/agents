@@ -23,6 +23,8 @@ import {
   observeToolCallRequests,
   type MCPConnectionIdentity
 } from "../../observability/mcp-tool-call";
+import type { McpTracer } from "../../observability/mcp-tracing/recorder";
+import { HTTP_NETWORK } from "../../observability/mcp-tracing/server";
 import { raceWithSignal } from "../abort";
 import {
   fetchMcpPrompts,
@@ -271,6 +273,8 @@ export class MCPClientConnection {
       capabilitySeed?: ClientCapabilities;
       /** SDK discovery result paired with a resumed Stateless HTTP session. */
       discoverResult?: DiscoverResult;
+      /** Records a CLIENT span for each request; unset when tracing is off. */
+      tracer?: McpTracer;
     } = { client: {}, transport: {} }
   ) {
     this.options = {
@@ -300,6 +304,16 @@ export class MCPClientConnection {
           if (!error && resources) this.resources = resources;
           this._onListChanged.fire();
         }
+      },
+      this.options.tracer && {
+        tracer: this.options.tracer,
+        ...(this.url.protocol.startsWith("http") && {
+          network: HTTP_NETWORK,
+          serverAddress: this.url.hostname,
+          serverPort: Number(
+            this.url.port || (this.url.protocol === "https:" ? 443 : 80)
+          )
+        })
       }
     );
     this._elicitationEnabled = created.elicitationEnabled;

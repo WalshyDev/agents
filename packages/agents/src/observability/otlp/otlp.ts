@@ -30,7 +30,7 @@ export type InstrumentationScope = {
 };
 
 /** OpenTelemetry's span kinds, as OTLP numbers them. */
-export const SpanKind = { INTERNAL: 1, CLIENT: 3 } as const;
+export const SpanKind = { INTERNAL: 1, SERVER: 2, CLIENT: 3 } as const;
 export type SpanKind = (typeof SpanKind)[keyof typeof SpanKind];
 
 /** OpenTelemetry's status codes, as OTLP numbers them. */
@@ -64,6 +64,14 @@ export type OTLPKeyValue = {
   readonly value: OTLPAnyValue;
 };
 
+/** A link from a span to another span, in this trace or another. */
+export type OTLPSpanLink = {
+  readonly traceId: string;
+  readonly spanId: string;
+  readonly traceState?: string;
+  readonly flags?: number;
+};
+
 /** One span in OTLP/JSON. */
 export type OTLPSpan = {
   readonly traceId: string;
@@ -75,6 +83,7 @@ export type OTLPSpan = {
   readonly startTimeUnixNano: string;
   readonly endTimeUnixNano: string;
   readonly attributes: readonly OTLPKeyValue[];
+  readonly links?: readonly OTLPSpanLink[];
   readonly status: SpanStatus;
 };
 
@@ -164,6 +173,8 @@ export type SpanStart = {
   /** Epoch ms; default now. */
   readonly startTime?: number;
   readonly attributes?: Attributes;
+  /** Spans this one is linked to, such as the context a request arrived in. */
+  readonly links?: readonly OTLPSpanLink[];
 };
 
 /** A span being recorded. Nothing is sent until it ends. */
@@ -175,6 +186,7 @@ export class SpanRecord {
   readonly parentSpanId?: string;
   readonly startTime: number;
   readonly attributes: Record<string, AttributeValue> = {};
+  readonly links: readonly OTLPSpanLink[];
   status: SpanStatus = { code: StatusCode.UNSET };
   ended = false;
 
@@ -188,6 +200,7 @@ export class SpanRecord {
     this.spanId = start.spanId ?? newSpanId();
     this.parentSpanId = start.parentSpanId;
     this.startTime = start.startTime ?? Date.now();
+    this.links = start.links ?? [];
     this.set(start.attributes ?? {});
   }
 
@@ -232,6 +245,7 @@ export class SpanRecord {
       startTimeUnixNano: unixNano(this.startTime),
       endTimeUnixNano: unixNano(endTime),
       attributes: keyValues(this.attributes),
+      ...(this.links.length ? { links: this.links } : {}),
       status: this.status
     };
   }
@@ -327,7 +341,7 @@ export class Exporter {
   private scheduled?: Promise<void>;
   private readonly sending = new Set<Promise<void>>();
 
-  constructor(private readonly options: ExporterOptions) {
+  constructor(readonly options: ExporterOptions) {
     // The `otlp` binding sets the Worker's name in its place.
     this.resource = keyValues({ "service.name": options.serviceName });
     this.envelopeBytes = byteLength(serializeRequest(this.request([])));
@@ -522,6 +536,8 @@ export type ExportedSpan = {
   readonly startMs: number;
   readonly endMs: number;
   readonly attributes: Readonly<Record<string, AttributeValue>>;
+  /** Present when the span has links. */
+  readonly links?: readonly OTLPSpanLink[];
   readonly status: SpanStatus;
   readonly resource: Readonly<Record<string, AttributeValue>>;
   readonly scope: string;
@@ -576,6 +592,7 @@ export function memoryExporter(): MemoryExporter {
               startMs: msOf(span.startTimeUnixNano),
               endMs: msOf(span.endTimeUnixNano),
               attributes: attributesOf(span.attributes),
+              ...(span.links?.length ? { links: span.links } : {}),
               status: span.status,
               resource,
               scope: scopeSpans.scope?.name ?? ""

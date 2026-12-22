@@ -10,7 +10,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { nativeTracing } from "../tracing/cloudflare";
 import type { NativeSpan, NativeTracing } from "../tracing/native";
-import { errorTypeOf } from "../tracing/tool-span";
+import { errorTypeOf, spanContexts } from "../tracing/tool-span";
 import {
   bindSpanToInvocation,
   registerInvocationFlush,
@@ -22,6 +22,7 @@ import {
   type TraceAttributes,
   type TracerLimits
 } from "../tracing/tracer";
+import { relateToAmbient, withAmbientSpan, type AmbientSpan } from "./ambient";
 import { anchorScope, type AnchorScope } from "./anchor-scope";
 import { MAX_SPAN_BYTES } from "./content";
 import {
@@ -113,6 +114,22 @@ export function spansForTracer(tracer: AgentTracer): OTLPSpans | undefined {
 const otlpSpanHandles = new WeakSet<AgentSpan>();
 const resolvedTracings = new WeakMap<TracingConfig, OTLPTracing>();
 const recordings = new WeakMap<OTLPTracing, TracingContent>();
+const sinks = new WeakMap<OTLPTracing, TracingSink>();
+
+/** @internal Where a tracing sends spans, and how it reports its own failures. */
+export type TracingSink = {
+  readonly sink: OTLPSink;
+  readonly warn: (warning: TracingWarning) => void;
+};
+
+/** A span's trace and span IDs: what a child needs from its parent. */
+type ParentContext = { readonly traceId: string; readonly spanId: string };
+
+/** Where a new span sits: under a parent, linked to a span, or a root. */
+type Relation = {
+  readonly parent?: ParentContext;
+  readonly link?: ParentContext;
+};
 
 /** @internal Whether `span` is a handle opened by `otlpTracing()`. */
 export function isOTLPSpanHandle(span: AgentSpan): boolean {
@@ -292,10 +309,22 @@ export function otlpTracing(options: OTLPTracingOptions): OTLPTracing {
       }
     };
 
+  // With none of this tracing's own spans open, an MCP request's span
+  // parents ours when it goes to the same sink, and is linked when it goes
+  // elsewhere. Other tracings' spans leave ours as they were.
+  const relationOf = (): Relation => {
+    const own = current.getStore();
+    if (own !== undefined) {
+      return { parent: own };
+    }
+
+    return relateToAmbient(options.exporter, (span) => span.source === "mcp");
+  };
+
   const describe = (
     name: string,
     attributes: TraceAttributes,
-    parent: OTLPSpanHandle | undefined
+    { parent, link }: Relation
   ): SpanStart => {
     const kind =
       name.startsWith("chat ") || attributes["gen_ai.operation.name"] === "chat"
@@ -307,7 +336,10 @@ export function otlpTracing(options: OTLPTracingOptions): OTLPTracing {
       kind,
       attributes,
       traceId: parent?.traceId ?? newTraceId(),
-      parentSpanId: parent?.spanId
+      parentSpanId: parent?.spanId,
+      ...(link !== undefined && {
+        links: [{ traceId: link.traceId, spanId: link.spanId }]
+      })
     };
   };
 
@@ -330,6 +362,7 @@ export function otlpTracing(options: OTLPTracingOptions): OTLPTracing {
       () => registerInvocationFlush(flush)
     );
     otlpSpanHandles.add(span);
+    spanContexts.set(span, { traceId, spanId, sink: options.exporter });
     return span;
   };
 
@@ -450,7 +483,7 @@ export function otlpTracing(options: OTLPTracingOptions): OTLPTracing {
       run: (span: AgentSpan) => MaybePromise<T>,
       _lifetime?: SpanLifetime
     ): T | Promise<T> {
-      return open(describe(name, attributes, current.getStore()), (span) => {
+      return open(describe(name, attributes, relationOf()), (span) => {
         const result = run(span);
 
         if (isPromiseLike(result)) {
@@ -476,7 +509,7 @@ export function otlpTracing(options: OTLPTracingOptions): OTLPTracing {
       activate: (span: AgentSpan) => T,
       _lifetime?: SpanLifetime
     ): T {
-      return open(describe(name, attributes, current.getStore()), activate);
+      return open(describe(name, attributes, relationOf()), activate);
     }
   };
 
@@ -484,16 +517,27 @@ export function otlpTracing(options: OTLPTracingOptions): OTLPTracing {
     open,
     current: () => current.getStore(),
     start(name, attributes, parent) {
-      const resolved =
-        parent === null ? undefined : (parent ?? current.getStore());
-      const span = startHandle(describe(name, attributes, resolved));
-      if (resolved !== undefined) return span;
+      const relation: Relation =
+        parent === null ? {} : parent !== undefined ? { parent } : relationOf();
+      const span = startHandle(describe(name, attributes, relation));
+      if (relation.parent !== undefined) {
+        return span;
+      }
+
       return withAnchor(span, name, () => span);
     },
     run(span, fn) {
       // Activate only our span. Replaying the root's snapshot would also
       // replace the caller's request context, including the requesting tab.
-      return current.run(span, () => withTracerLimits(OTLP_TRACER_LIMITS, fn));
+      const ambient: AmbientSpan = {
+        traceId: span.traceId,
+        spanId: span.spanId,
+        source: "otlp",
+        sink: options.exporter
+      };
+      return current.run(span, () =>
+        withAmbientSpan(ambient, () => withTracerLimits(OTLP_TRACER_LIMITS, fn))
+      );
     }
   };
 
@@ -506,6 +550,7 @@ export function otlpTracing(options: OTLPTracingOptions): OTLPTracing {
   };
   spansOf.set(tracer, spans);
   recordings.set(tracing, recording);
+  sinks.set(tracing, { sink: options.exporter, warn });
   return tracing;
 }
 
@@ -531,6 +576,15 @@ export function recordingOf(tracing: OTLPTracing): TracingContent {
     throw new TypeError("Not an OTLPTracing created by otlpTracing()");
   }
   return recording;
+}
+
+/** @internal Where `tracing` sends spans. */
+export function sinkOf(tracing: OTLPTracing): TracingSink {
+  const sink = sinks.get(tracing);
+  if (sink === undefined) {
+    throw new TypeError("Not an OTLPTracing created by otlpTracing()");
+  }
+  return sink;
 }
 
 /** @internal */

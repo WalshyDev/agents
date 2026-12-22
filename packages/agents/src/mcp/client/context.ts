@@ -1,5 +1,6 @@
 import type { Emitter } from "../../core/events";
 import type { MCPObservabilityEvent } from "../../observability/mcp";
+import type { McpTracer } from "../../observability/mcp-tracing/recorder";
 import type { MCPClientConnection } from "./connection";
 import type { AgentMcpOAuthProvider } from "./do-oauth-client-provider";
 import type { McpServerStore } from "./server-store";
@@ -32,6 +33,8 @@ export type McpClientContext = {
   readonly createAuthProvider:
     | ((callbackUrl: string) => AgentMcpOAuthProvider)
     | undefined;
+  /** Records the client's MCP spans; `undefined` when tracing is off. */
+  tracer(): McpTracer | undefined;
   /** Connection-level and manager-level observability events. */
   readonly observability: Emitter<MCPObservabilityEvent>;
   /** Tell listeners a server's state changed. */

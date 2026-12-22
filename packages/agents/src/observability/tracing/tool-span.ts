@@ -6,14 +6,28 @@
  * @internal
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import { withAmbientSpan, type AmbientSpan } from "../otlp/ambient";
 import type { AgentSpan } from "./tracer";
 
 const toolSpan = new AsyncLocalStorage<AgentSpan>();
 const claimed = new WeakSet<AgentSpan>();
 
-/** Runs `run`, a tool's work, with `span` as its `execute_tool` span. */
-export function runInToolSpan<T>(span: AgentSpan, run: () => T): T {
-  return toolSpan.run(span, run);
+/**
+ * Runs `run`, a tool's work, with `span` as its `execute_tool` span. A tracer
+ * whose spans go to OTLP without its own ambient span passes `ambient`, so an
+ * MCP request the tool makes can send the span on and nest under it.
+ */
+export function runInToolSpan<T>(
+  span: AgentSpan,
+  run: () => T,
+  ambient?: AmbientSpan
+): T {
+  if (ambient === undefined) {
+    return toolSpan.run(span, run);
+  }
+
+  spanContexts.set(span, ambient);
+  return toolSpan.run(span, () => withAmbientSpan(ambient, run));
 }
 
 /**
@@ -27,6 +41,20 @@ export function claimToolSpan(): AgentSpan | undefined {
   claimed.add(span);
   return span;
 }
+
+/** Where a span is exported, and its IDs: what a request it makes sends on. */
+export type SpanContext = {
+  readonly traceId: string;
+  readonly spanId: string;
+  /** The span's OTLP sink, compared by identity. */
+  readonly sink: object;
+};
+
+/**
+ * Each traced tool span's IDs and sink, set by a tracer whose spans go to
+ * OTLP, so a request the tool makes can send the span on.
+ */
+export const spanContexts = new WeakMap<AgentSpan, SpanContext>();
 
 const errorTypes = new WeakMap<object, string>();
 

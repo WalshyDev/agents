@@ -126,6 +126,8 @@ export {
   isPlatformTransientError
 } from "./retries";
 import { MCPClientManager } from "./mcp/client";
+import { agentMcpTracing } from "./mcp/client/manager";
+import type { McpTracingSetting } from "./observability/mcp-tracing/recorder";
 import type {
   WorkflowCallback,
   RunWorkflowOptions,
@@ -698,6 +700,35 @@ export class Agent<
    */
   declare readonly taskDefinitions?: TaskHandlers;
 
+  /**
+   * How this agent records MCP spans: where they go, and which tool
+   * arguments and results to record (`McpTracingOptions`), or `false` for
+   * none (`true` asks for the defaults). Its MCP client follows it, and so
+   * does the server of an `McpAgent`.
+   *
+   * A tool's first `tools/call` through `this.mcp` is recorded on the agent's
+   * `execute_tool` span, not an MCP span, so this doesn't apply to it. To
+   * stop recording that call's arguments and result, set `toolCalls: false`
+   * on the agent's `tracing` (`storeTools = false` on Think and
+   * `AIChatAgent`), and `errors: false` for its error text.
+   *
+   * - Spans go to `mcpTracing.tracing`, else to the agent's `tracing`, else
+   *   to `env.OTLP` when the Worker has an `otlp` binding named `OTLP`.
+   * - The agent's `tracing` content settings (`content`, `toolCalls`,
+   *   `errors`) apply wherever they go; `storeTools` fills in only what
+   *   those leave unset. Only an explicit `storeArguments` or
+   *   `storeResults` here overrides them; `maxPayloadBytes` and `redact`
+   *   never turn recording on.
+   * - Think and `AIChatAgent` with `tracing` unset trace natively and record
+   *   no MCP spans unless this is set.
+   *
+   * ```ts
+   * mcpTracing = false;
+   * mcpTracing: McpTracingSetting = { storeArguments: (tool) => tool !== "login" };
+   * ```
+   */
+  declare mcpTracing?: McpTracingSetting;
+
   readonly mcp: MCPClientManager;
 
   /** Workflow instances this Agent started; `runWorkflow()` and friends delegate to it. */
@@ -1248,7 +1279,9 @@ export class Agent<
         return new MCPClientManager(this._ParentClass.name, "0.0.1", {
           env: this.env,
           createAuthProvider: (callbackUrl) =>
-            this.createMcpOAuthProvider(callbackUrl)
+            this.createMcpOAuthProvider(callbackUrl),
+          // One payload policy for the agent, read when a connection opens.
+          mcpTracing: () => agentMcpTracing(this)
         });
       }
     );

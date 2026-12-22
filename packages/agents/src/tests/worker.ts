@@ -109,8 +109,12 @@ import type { TestBrowserAgent } from "./agents/browser.ts";
 
 // Re-export all test agents so existing imports (e.g. `import { type Env } from "./worker"`)
 // and the bindings in cloudflare.config.ts continue to work.
+export { BurstMcpAgent, SlowOtlp } from "./tracing-burst.ts";
+import { handleTracingBurst } from "./tracing-burst.ts";
 export {
   TestCodemodeMcpAgent,
+  TestTracedMcpAgent,
+  TestContentOffMcpAgent,
   TestMcpAgent,
   TestMcpJurisdiction,
   TestAddMcpServerAgent,
@@ -217,6 +221,8 @@ export {
 
 import type {
   TestCodemodeMcpAgent,
+  TestTracedMcpAgent,
+  TestContentOffMcpAgent,
   TestRpcMcpClientAgent,
   TestEmailAgent,
   TestCaseSensitiveAgent,
@@ -311,6 +317,9 @@ export type Env = {
   TestBrowserAgent: DurableObjectNamespace<TestBrowserAgent>;
   MCP_OBJECT: DurableObjectNamespace<McpAgent>;
   TestCodemodeMcpAgent: DurableObjectNamespace<TestCodemodeMcpAgent>;
+  TestTracedMcpAgent: DurableObjectNamespace<TestTracedMcpAgent>;
+  BurstMcpAgent: DurableObjectNamespace;
+  TestContentOffMcpAgent: DurableObjectNamespace<TestContentOffMcpAgent>;
   EmailAgent: DurableObjectNamespace<TestEmailAgent>;
   CaseSensitiveAgent: DurableObjectNamespace<TestCaseSensitiveAgent>;
   UserNotificationAgent: DurableObjectNamespace<TestUserNotificationAgent>;
@@ -387,6 +396,8 @@ export type Env = {
 
 import {
   TestCodemodeMcpAgent as CodemodeMcpAgentImpl,
+  TestContentOffMcpAgent as ContentOffMcpAgentImpl,
+  TestTracedMcpAgent as TracedMcpAgentImpl,
   TestMcpAgent as McpAgentImpl
 } from "./agents";
 
@@ -406,6 +417,39 @@ export default {
 
     if (url.pathname === "/mcp") {
       return McpAgentImpl.serve("/mcp").fetch(request, env, ctx);
+    }
+
+    if (url.pathname.startsWith("/tracing-burst/")) {
+      return handleTracingBurst(request, env, ctx);
+    }
+
+    if (
+      url.pathname === "/traced-sse" ||
+      url.pathname === "/traced-sse/message"
+    ) {
+      return TracedMcpAgentImpl.serveSSE("/traced-sse", {
+        binding: "TestTracedMcpAgent"
+      }).fetch(request, env, ctx);
+    }
+
+    if (url.pathname === "/content-off-mcp") {
+      return ContentOffMcpAgentImpl.serve("/content-off-mcp", {
+        binding: "TestContentOffMcpAgent"
+      }).fetch(request, env, ctx);
+    }
+
+    if (url.pathname === "/traced-mcp") {
+      return TracedMcpAgentImpl.serve("/traced-mcp", {
+        binding: "TestTracedMcpAgent"
+      }).fetch(request, env, ctx);
+    }
+
+    if (url.pathname === "/rpc-traced-mcp") {
+      const stub = await getAgentByName(
+        env.TestTracedMcpAgent,
+        `rpc:${url.searchParams.get("session")}`
+      );
+      return Response.json(await stub.handleMcpMessage(await request.json()));
     }
 
     if (url.pathname === "/codemode-mcp") {

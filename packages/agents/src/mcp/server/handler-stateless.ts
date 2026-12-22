@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   createMcpHandler as createSdkMcpHandler,
   hostHeaderValidationResponse,
@@ -19,11 +20,29 @@ import {
 import { internalErrorResponse, reportHandlerError } from "./handler-errors";
 import { createLegacyCompatibilityRequestHandler } from "./handler-legacy-compat";
 import type { CORSOptions } from "../types";
+import {
+  resolveMcpTracer,
+  workerEnv,
+  type McpTracer,
+  type McpTracingSetting
+} from "../../observability/mcp-tracing/recorder";
+import {
+  HTTP_NETWORK,
+  instrumentNextConnect,
+  recordAuthFailure
+} from "../../observability/mcp-tracing/server";
 
 export interface CreateStatelessMcpHandlerOptions extends Omit<
   SdkCreateMcpHandlerOptions,
   "bus"
 > {
+  /**
+   * How the server records MCP spans: where they go, and which tool
+   * arguments and results to record (`McpTracingOptions`), or `false` for
+   * none. Default: `env.OTLP`, when the Worker has an `otlp` binding named
+   * `OTLP`, recording arguments and results.
+   */
+  mcpTracing?: McpTracingSetting;
   /** Exact pathname handled by this Worker wrapper. @default "/mcp" */
   route?: string;
   /** CORS headers applied by the Worker wrapper. Pass `false` to disable. */
@@ -46,16 +65,44 @@ export interface CreateStatelessMcpHandlerOptions extends Omit<
   authContext?: McpAuthContext;
 }
 
+/** Options for one request through `handler.fetch()`. */
+export type StatelessMcpHandlerRequestOptions = McpHandlerRequestOptions & {
+  /**
+   * The request's execution context. MCP tracing passes its spans to
+   * `ctx.waitUntil()` so they are exported after the response; without it,
+   * a span that ends after the response may be lost.
+   */
+  ctx?: ExecutionContext;
+};
+
 export type StatelessMcpHandler = {
   (request: Request, env: unknown, ctx: ExecutionContext): Promise<Response>;
+  /**
+   * Serves one request: `fetch(request, env, ctx)`, as a Worker or an
+   * `OAuthProvider` calls it, or `fetch(request, options)`. MCP tracing
+   * needs the execution context (`ctx`) to export spans after the response.
+   */
   fetch(
     request: Request,
-    options?: McpHandlerRequestOptions
+    options?: StatelessMcpHandlerRequestOptions
+  ): Promise<Response>;
+  fetch(
+    request: Request,
+    env: unknown,
+    ctx: ExecutionContext
   ): Promise<Response>;
   notify: ServerNotifier;
 };
 
 export type StatelessMcpServerInput = McpServerFactory;
+
+/** The tracing of the request a handler is serving. */
+type RequestTrace = {
+  readonly tracer: McpTracer;
+  readonly waitUntil?: (promise: Promise<unknown>) => void;
+  /** Whether the server recorded a span for the request. */
+  recorded: boolean;
+};
 
 const DEFAULT_CORS_OPTIONS: Required<CORSOptions> = {
   origin: "*",
@@ -167,16 +214,38 @@ export function createStatelessMcpHandler(
     allowedOriginHostnames,
     authContext,
     legacy = "stateless",
+    mcpTracing,
     ...sdkOptions
   } = options;
 
-  const sdkHandler = createSdkMcpHandler(factory, {
+  // Each request's server instance records the request's span on the
+  // transport the SDK connects it to.
+  const requestTraces = new AsyncLocalStorage<RequestTrace>();
+  const tracedFactory: McpServerFactory = async (context) => {
+    const product = await factory(context);
+    const trace = requestTraces.getStore();
+
+    if (trace !== undefined) {
+      instrumentNextConnect(product, {
+        tracer: () => trace.tracer,
+        network: HTTP_NETWORK,
+        waitUntil: () => trace.waitUntil,
+        onSpan: () => {
+          trace.recorded = true;
+        }
+      });
+    }
+
+    return product;
+  };
+
+  const sdkHandler = createSdkMcpHandler(tracedFactory, {
     ...sdkOptions,
     legacy: "reject"
   });
   const legacyCompatibilityHandler =
     legacy === "stateless"
-      ? createLegacyCompatibilityRequestHandler(factory, {
+      ? createLegacyCompatibilityRequestHandler(tracedFactory, {
           keepAliveMs: sdkOptions.keepAliveMs,
           onerror: sdkOptions.onerror
         })
@@ -185,7 +254,9 @@ export function createStatelessMcpHandler(
   const serve = async (
     request: Request,
     requestOptions?: McpHandlerRequestOptions,
-    workerCtx?: ExecutionContext
+    workerCtx?: ExecutionContext,
+    env: unknown = workerEnv(),
+    flushCtx: ExecutionContext | undefined = workerCtx
   ): Promise<Response> => {
     const requestUrl = new URL(request.url);
     if (requestUrl.pathname !== route) {
@@ -278,15 +349,31 @@ export function createStatelessMcpHandler(
         requestOptions || authInfo
           ? { ...requestOptions, ...(authInfo && { authInfo }) }
           : undefined;
-      const invoke = async () => {
+      const trace = traceFor(mcpTracing, env, flushCtx);
+      const handle = async () => {
         if (legacyRequest && legacyCompatibilityHandler) {
           return legacyCompatibilityHandler.fetch(request, upstreamOptions);
         }
         return sdkHandler.fetch(request, upstreamOptions);
       };
+      const invoke = () =>
+        trace === undefined ? handle() : requestTraces.run(trace, handle);
       const response = resolvedAuthContext
         ? await runWithAuthContext(resolvedAuthContext, invoke)
         : await invoke();
+
+      // A request refused for its credentials never reached a server.
+      if (
+        trace !== undefined &&
+        !trace.recorded &&
+        (response.status === 401 || response.status === 403)
+      ) {
+        recordAuthFailure(trace.tracer, request, response.status, {
+          network: HTTP_NETWORK,
+          waitUntil: trace.waitUntil
+        });
+      }
+
       return withCors(
         wrapResponseBodyWithAuthContext(response, resolvedAuthContext),
         corsOptions
@@ -297,13 +384,71 @@ export function createStatelessMcpHandler(
     }
   };
 
-  const callable = (request: Request, _env: unknown, ctx: ExecutionContext) =>
-    serve(request, undefined, ctx);
-  const fetch = (request: Request, requestOptions?: McpHandlerRequestOptions) =>
-    serve(request, requestOptions);
+  const callable = (request: Request, env: unknown, ctx: ExecutionContext) =>
+    serve(request, undefined, ctx, env);
+  const fetch = (
+    request: Request,
+    envOrOptions?: unknown,
+    executionCtx?: ExecutionContext
+  ) => {
+    // Called as a Worker's fetch, such as by `OAuthProvider`.
+    if (isExecutionContext(executionCtx)) {
+      return serve(request, undefined, executionCtx, envOrOptions);
+    }
+
+    const requestOptions = envOrOptions as
+      | StatelessMcpHandlerRequestOptions
+      | undefined;
+    const { ctx, ...upstream } = requestOptions ?? {};
+    return serve(
+      request,
+      requestOptions === undefined ? undefined : upstream,
+      undefined,
+      workerEnv(),
+      ctx
+    );
+  };
 
   return Object.assign(callable, {
     fetch,
     notify: sdkHandler.notify
   }) as StatelessMcpHandler;
+}
+
+function isExecutionContext(value: unknown): value is ExecutionContext {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { waitUntil?: unknown }).waitUntil === "function"
+  );
+}
+
+/**
+ * The tracing for one request, with a tracer of its own: no request sends,
+ * or waits on, another's spans. `undefined` when MCP tracing is off.
+ */
+function traceFor(
+  options: McpTracingSetting | undefined,
+  env: unknown,
+  workerCtx: ExecutionContext | undefined
+): RequestTrace | undefined {
+  let tracer: McpTracer | undefined;
+  try {
+    tracer = resolveMcpTracer(options, env);
+  } catch (error) {
+    console.warn(
+      "agents: MCP tracing is misconfigured and was skipped:",
+      error
+    );
+  }
+
+  if (tracer === undefined) {
+    return undefined;
+  }
+
+  return {
+    tracer,
+    waitUntil: workerCtx && ((promise) => workerCtx.waitUntil(promise)),
+    recorded: false
+  };
 }

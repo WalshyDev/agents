@@ -13,6 +13,8 @@
  */
 
 export { TaskSettlement } from "../tasks/settlement";
+export { DECLARES_TRACING, agentMcpTracing } from "../mcp/client/manager";
+export { AGENT_RECORDING } from "../observability/mcp-tracing/recorder";
 export { RECENT_MESSAGE_LIMIT } from "../sessions/core";
 export { moveReleaseStreams } from "../streams/release-migration";
 export {

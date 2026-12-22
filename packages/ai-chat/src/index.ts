@@ -63,6 +63,7 @@ import {
 import type { Streams } from "agents/streams";
 import { Sessions, type Session } from "agents/sessions";
 import {
+  DECLARES_TRACING,
   distrustHeld,
   heldTrustIn,
   onlyServerToolCalls
@@ -566,6 +567,9 @@ export class AIChatAgent<
    * native tracing. OTLP records content unless you set `content: false`.
    */
   tracing?: TracingConfig;
+
+  /** @internal Unset `tracing` keeps this agent's MCP client off OTLP too. */
+  static readonly [DECLARES_TRACING] = true;
 
   /** This agent as the chat module's host: the app's hooks, called. */
   private readonly _turns: TurnHost = new TurnHost(this._forTurns());

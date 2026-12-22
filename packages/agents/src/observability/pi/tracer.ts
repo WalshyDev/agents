@@ -1441,9 +1441,13 @@ export class Tracer {
       body: (anchor) => {
         if (!tool) return call(callback, phase);
         tool.anchor = anchor;
-        return runInToolSpan(this.toolSpan(tool), () =>
-          call(callback, phase)
-        ).finally(() => {
+        // An MCP client call the tool makes nests under the call's span.
+        return runInToolSpan(this.toolSpan(tool), () => call(callback, phase), {
+          traceId: run.traceId,
+          spanId: tool.span.spanId,
+          source: "otlp",
+          sink: this.exporter.options.sink
+        }).finally(() => {
           if (tool.anchor === anchor) tool.anchor = undefined;
         });
       }

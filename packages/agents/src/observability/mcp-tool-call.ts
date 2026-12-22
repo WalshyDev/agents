@@ -75,14 +75,18 @@ export async function describeMcpToolCall<R>(
   call: () => Promise<R>
 ): Promise<R> {
   const span = claimToolSpan();
-  if (!span?.isTraced) return call();
+  // A call that isn't described, such as one an elicitation handler makes
+  // while the first is open, mustn't pass for the call that is.
+  if (!span?.isTraced) return outsideDescribedToolCall(call);
 
   record(span, () => callAttributes(toolName, connection()));
   let result: R;
   try {
-    result = await observeRequestId(
-      (id) => record(span, () => ({ [RPC.RequestID]: id })),
-      call
+    result = await describedCall.run({ toolName, span }, () =>
+      observeRequestId(
+        (id) => record(span, () => ({ [RPC.RequestID]: id })),
+        call
+      )
     );
   } catch (error) {
     record(span, () => failureAttributes(error, signal));
@@ -204,6 +208,31 @@ function observeRequestId<T>(
   call: () => T
 ): T {
   return requestIdObserver.run({ onRequestId }, call);
+}
+
+/** A `tools/call` that {@link describeMcpToolCall} describes on a tool's span. */
+export type DescribedToolCall = {
+  /** The tool's name on the server. */
+  readonly toolName: string;
+  /** The `execute_tool` span that describes it. */
+  readonly span: AgentSpan;
+};
+
+const describedCall = new AsyncLocalStorage<DescribedToolCall | undefined>();
+
+/**
+ * The described call the current work belongs to, so MCP client tracing
+ * records no second span for its requests. MCP client tracing runs each
+ * request {@link outsideDescribedToolCall}, so what a request starts, such as
+ * an elicitation handler, isn't taken for the call.
+ */
+export function describedToolCall(): DescribedToolCall | undefined {
+  return describedCall.getStore();
+}
+
+/** Runs `run` as work that is no described call's. */
+export function outsideDescribedToolCall<T>(run: () => T): T {
+  return describedCall.run(undefined, run);
 }
 
 /** Has `transport` report the `tools/call` requests it sends to their spans. */
